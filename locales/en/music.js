@@ -17,7 +17,7 @@ export default {
             WARNING: 'Quaver will disconnect <t:%1:R>.',
         },
     },
-    NODE_MIGRATION: 'Quaver detected an issue with the current audio server and has migrated your session to another server.',
+    NODE_MIGRATION: 'Quaver encountered an issue with the current audio server and switched your session to another server. There may be a slight hitch in audio.',
     NOT_READY: 'One moment please! Quaver is still starting up.',
     PLAYER: {
         CONNECTION_UNSTABLE: 'Quaver has detected an unstable connection to Discord\'s media server. If you are hearing stuttering / robotic audio or nothing at all, please try changing your [Voice Region](https://support.discord.com/hc/en-us/articles/1500007645701-Voice-Regions-on-Discord-FAQ).',
