@@ -1,14 +1,20 @@
 import type { QuaverClient } from '#src/lib';
 import { TypedEmitter } from 'tiny-typed-emitter';
 import type { NodeOptions, NodeEvents } from 'lavaclient';
+import { LavalinkWSClientState } from 'lavalink-ws-client';
+import type {
+    RESTGetAPINodeInfoResult,
+    RESTPatchAPIPlayerJSONBody,
+} from 'lavalink-protocol';
 import { QuaverNode } from './QuaverNode';
 import { ClusterPlayerManager } from './ClusterPlayerManager';
 import { Penalties } from './Penalties';
+import type { QuaverPlayer } from './QuaverPlayer';
 import type { RegionAffinity } from './RegionAffinity';
+import { MessageOptionsBuilderType } from '../ReplyHandler';
 import { settings } from '../util';
 import { logger } from '../logger';
 import { QuaverGuild } from '../guild';
-import { MessageFlags } from 'discord.js';
 
 export interface QuaverClusterNodeOptions {
     info: NodeOptions['info'];
@@ -34,6 +40,9 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
     private regionAffinity: RegionAffinity | null;
     private pruneInterval?: ReturnType<typeof setInterval>;
     private affinityCache: Map<string, { nodeId: string; regionPrefix: string; avgPing: number; lastUpdated: number }> = new Map();
+    private hasEmittedReady = false;
+    private disconnecting = false;
+    private migratingNodes: Set<string> = new Set();
 
     constructor(options: QuaverClusterOptions, client: QuaverClient, regionAffinity: RegionAffinity | null = null) {
         super();
@@ -58,34 +67,15 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
 
             this.nodes.set(nodeId, node);
 
-            // Forward all events from individual nodes to the cluster
-            // This ensures music events work correctly in multi-node mode
+            // Forward queue events from individual nodes to the cluster
             node.on('trackStart', (player, track): void => {
                 this.emit('trackStart', player, track);
             });
             node.on('trackEnd', (player, track): void => {
                 this.emit('trackEnd', player, track);
             });
-            node.on('trackStuck', (player, track, threshold): void => {
-                this.emit('trackStuck', player, track, threshold);
-            });
-            node.on('trackException', (player, track, exception): void => {
-                this.emit('trackException', player, track, exception);
-            });
             node.on('queueFinish', (player): void => {
                 this.emit('queueFinish', player);
-            });
-            node.on('error', (player, error): void => {
-                this.emit('error', player, error);
-            });
-            node.on('connected', (player, voice): void => {
-                this.emit('connected', player, voice);
-            });
-            node.on('disconnected', (player): void => {
-                this.emit('disconnected', player);
-            });
-            node.on('ready', (player): void => {
-                this.emit('ready', player);
             });
 
             // Handle WebSocket connection errors to prevent crashes
@@ -98,15 +88,53 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
                 });
             });
 
+            node.ws.on('ready', (event): void => {
+                (node.ws as unknown as { reconnectTry: number }).reconnectTry = 0;
+                logger.info({
+                    message: `Node ${nodeId} ready (resumed: ${event.resumed}, took: ${event.took}ms)`,
+                    label: 'Lavalink',
+                });
+
+                if (!this.hasEmittedReady) {
+                    this.hasEmittedReady = true;
+                    this.emit('ready', event);
+                } else if (!event.resumed && node.players.cache.size > 0) {
+                    void this.recoverPlayersOnNode(nodeId, node);
+                }
+
+                void this.migrateOrphanedPlayers();
+            });
+
             node.ws.on('disconnected', (event): void => {
                 logger.warn({
                     message: `Node ${nodeId} disconnected (code: ${event.code}, reconnecting: ${event.reconnecting})`,
                     label: 'Lavalink',
                 });
 
+                if (
+                    this.disconnecting ||
+                    this.client.updateHandler?.restartInProgress ||
+                    node.ws.state === LavalinkWSClientState.Disconnecting
+                ) {
+                    return;
+                }
+
                 // If not reconnecting or resuming, migrate active players to another node
                 if (!event.reconnecting) {
-                    void this.migratePlayersFromNode(nodeId, node);
+                    if (this.hasAvailableOrRecoveringNodes(nodeId)) {
+                        void this.migratePlayersFromNode(nodeId, node);
+                    } else {
+                        logger.error({
+                            message: `All Lavalink nodes are unavailable (last disconnected: ${nodeId}, code: ${event.code})`,
+                            label: 'Lavalink',
+                        });
+                        this.emit(
+                            'error',
+                            new Error(
+                                `All Lavalink nodes are unavailable (last disconnected: ${nodeId}, code: ${event.code})`,
+                            ),
+                        );
+                    }
                 }
             });
 
@@ -159,121 +187,389 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
         }
     }
 
+    private getNodeId(targetNode: QuaverNode): string | undefined {
+        for (const [nodeId, node] of this.nodes.entries()) {
+            if (node === targetNode) {
+                return nodeId;
+            }
+        }
+        return undefined;
+    }
+
+    hasAvailableOrRecoveringNodes(excludeNodeId?: string): boolean {
+        for (const [nodeId, node] of this.nodes.entries()) {
+            if (nodeId === excludeNodeId) continue;
+            if (this.isNodeReady(node)) return true;
+            const state = node.ws?.state;
+            if (
+                state === LavalinkWSClientState.Connecting ||
+                state === LavalinkWSClientState.Handshaking ||
+                state === LavalinkWSClientState.Reconnecting
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    async fetchNodeInfo(): Promise<RESTGetAPINodeInfoResult> {
+        let lastError: unknown;
+        for (const [nodeId, node] of this.nodes.entries()) {
+            try {
+                return await node.api.info();
+            } catch (error) {
+                lastError = error;
+                logger.warn({
+                    message: `Failed to fetch node info from ${nodeId}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'Lavalink',
+                });
+            }
+        }
+        throw lastError instanceof Error
+            ? lastError
+            : new Error('Failed to fetch Lavalink node info from all nodes');
+    }
+
+    private async transferPlayerToNode(
+        player: QuaverPlayer<QuaverNode>,
+        sourceNodeId: string,
+        sourceNode: QuaverNode,
+        targetNodeId: string,
+        targetNode: QuaverNode,
+        notifyGuild: boolean,
+    ): Promise<boolean> {
+        const guildId = player.guild.id;
+        const guild = player.guild ?? this.client.guilds.cache.get(guildId);
+        if (!guild) {
+            logger.warn({
+                message: `Cannot migrate player for guild ${guildId}: guild not found`,
+                label: 'Lavalink',
+            });
+            return false;
+        }
+
+        const targetSession = targetNode.ws.session;
+        if (!targetSession || !this.isNodeReady(targetNode)) {
+            return false;
+        }
+
+        const voiceUpdate = (
+            player.voice as unknown as {
+                voiceUpdate?: {
+                    event?: { token?: string; endpoint?: string };
+                    sessionId?: string;
+                };
+            }
+        ).voiceUpdate;
+        const voiceChannelId =
+            player.voice.channelId ??
+            player.voice.server?.channelId ??
+            guild.members.me?.voice?.channelId ??
+            null;
+        const voiceToken =
+            voiceUpdate?.event?.token ?? player.voice.server?.token;
+        const voiceEndpoint =
+            voiceUpdate?.event?.endpoint ?? player.voice.server?.endpoint;
+        const voiceSessionId =
+            voiceUpdate?.sessionId ?? player.voice.server?.sessionId;
+        const hasVoiceCredentials = !!(
+            voiceToken &&
+            voiceEndpoint &&
+            voiceSessionId
+        );
+
+        if (!voiceChannelId && !hasVoiceCredentials) {
+            logger.warn({
+                message: `Cannot migrate player for guild ${guildId}: no voice state available`,
+                label: 'Lavalink',
+            });
+            if (sourceNode !== targetNode) {
+                sourceNode.players.cache.delete(guildId);
+            }
+            this.players.deleteNodeForGuild(guildId);
+            return false;
+        }
+
+        const currentTrack =
+            player.track ??
+            (player.playing || player.paused ? player.queue.current : null);
+        const isStream =
+            currentTrack?.info?.isStream ??
+            player.queue.current?.info?.isStream ??
+            false;
+        const savedPosition =
+            !isStream && player.position > 0 ? Math.floor(player.position) : 0;
+        const savedPaused = player.paused;
+        const savedVolume = player.volume;
+        const savedFilters =
+            player.filters && Object.keys(player.filters).length > 0
+                ? player.filters
+                : undefined;
+
+        const oldNode = player.node;
+        const oldApi = player.api;
+        const newApi = targetSession.player(guildId);
+
+        player.node = targetNode;
+        player.api = newApi;
+        if (sourceNode !== targetNode) {
+            sourceNode.players.cache.delete(guildId);
+            targetNode.players.cache.set(guildId, player);
+        }
+        this.players.setNodeForGuild(guildId, targetNodeId);
+
+        const updateBody: RESTPatchAPIPlayerJSONBody = {
+            volume: savedVolume,
+            paused: savedPaused,
+            ...(savedFilters ? { filters: savedFilters } : {}),
+            ...(hasVoiceCredentials
+                ? {
+                      voice: {
+                          token: voiceToken,
+                          endpoint: voiceEndpoint,
+                          sessionId: voiceSessionId,
+                          channelId: voiceChannelId,
+                      },
+                  }
+                : {}),
+            ...(currentTrack?.encoded
+                ? {
+                      track: currentTrack.userData
+                          ? {
+                                encoded: currentTrack.encoded,
+                                userData: currentTrack.userData,
+                            }
+                          : {
+                                encoded: currentTrack.encoded,
+                            },
+                      ...(savedPosition > 0 ? { position: savedPosition } : {}),
+                  }
+                : {}),
+        };
+        if (currentTrack?.encoded) {
+            player.queue.suppressNextTrackStart = true;
+        }
+
+        try {
+            await player.update(updateBody);
+        } catch (error) {
+            player.queue.suppressNextTrackStart = false;
+            player.node = oldNode;
+            player.api = oldApi;
+            if (sourceNode !== targetNode) {
+                targetNode.players.cache.delete(guildId);
+                sourceNode.players.cache.set(guildId, player);
+            }
+            this.players.setNodeForGuild(guildId, sourceNodeId);
+            logger.error({
+                message: `Failed to transfer player for guild ${guildId} from ${sourceNodeId} to ${targetNodeId}`,
+                label: 'Lavalink',
+                error,
+            });
+            return false;
+        }
+
+        if (!hasVoiceCredentials && voiceChannelId) {
+            player.voice.connect(voiceChannelId, { deafened: true });
+        }
+
+        if (notifyGuild) {
+            try {
+                const wrappedGuild = await QuaverGuild.wrap(guild);
+                await player.sendMessage(
+                    wrappedGuild.locale('MUSIC.NODE_MIGRATION'),
+                    { type: MessageOptionsBuilderType.Warning },
+                );
+            } catch (error) {
+                logger.warn({
+                    message: `Failed to send migration notice for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'Lavalink',
+                });
+            }
+        }
+
+        logger.info({
+            message: `Successfully transferred player for guild ${guildId} from ${sourceNodeId} to ${targetNodeId}`,
+            label: 'Lavalink',
+        });
+        return true;
+    }
+
     /**
      * Migrate active players from a failed node to other available nodes
      */
     private async migratePlayersFromNode(failedNodeId: string, failedNode: QuaverNode): Promise<void> {
-        const activePlayers = Array.from(failedNode.players.cache.values());
-        if (activePlayers.length === 0) return;
+        if (this.migratingNodes.has(failedNodeId)) return;
+        this.migratingNodes.add(failedNodeId);
 
-        logger.info(`Migrating ${activePlayers.length} player(s) from failed node ${failedNodeId}`);
+        try {
+            const activePlayers = Array.from(failedNode.players.cache.values());
+            if (activePlayers.length === 0) return;
 
-        for (const player of activePlayers) {
-            try {
-                // Check if there are other nodes available
-                if (this.nodes.size <= 1) {
-                    logger.warn(`Cannot migrate player for guild ${player.guildId}: no other nodes available`);
-                    continue;
-                }
+            logger.info({
+                message: `Migrating ${activePlayers.length} player(s) from failed node ${failedNodeId}`,
+                label: 'Lavalink',
+            });
 
-                // Get the guild to determine voice region
-                const guild = this.client.guilds.cache.get(player.guildId);
-                if (!guild) {
-                    logger.warn(`Cannot migrate player for guild ${player.guildId}: guild not found`);
-                    continue;
-                }
+            for (const player of activePlayers) {
+                try {
+                    if (this.nodes.size <= 1) {
+                        logger.warn({
+                            message: `Cannot migrate player for guild ${player.guild?.id ?? player.id}: no other nodes available`,
+                            label: 'Lavalink',
+                        });
+                        continue;
+                    }
 
-                // Select a new node (exclude the failed one)
-                const voiceChannel = guild.members.me?.voice?.channel;
-                const region = voiceChannel?.rtcRegion ?? null;
-                const regionPrefix = region ? null : this.players['guildRegionPrefixMap'].get(player.guildId) ?? null;
-                let newNode = this.getNodeForRegion(region, regionPrefix);
+                    const guild = player.guild ?? this.client.guilds.cache.get(player.id);
+                    if (!guild) {
+                        logger.warn({
+                            message: `Cannot migrate player for guild ${player.id}: guild not found`,
+                            label: 'Lavalink',
+                        });
+                        continue;
+                    }
 
-                // If we got the same failed node, try to get any other available node
-                if (newNode === failedNode) {
+                    const voiceChannel = guild.members.me?.voice?.channel;
+                    const region = voiceChannel?.rtcRegion ?? null;
+                    const regionPrefix = region
+                        ? null
+                        : this.players.getRegionPrefixForGuild(guild.id);
+                    const preferredNode = this.getNodeForRegion(
+                        region,
+                        regionPrefix,
+                        failedNodeId,
+                    );
+
+                    const candidates: Array<{ nodeId: string; node: QuaverNode }> = [];
+                    const seenIds = new Set<string>([failedNodeId]);
+
+                    if (
+                        preferredNode &&
+                        preferredNode !== failedNode &&
+                        this.isNodeReady(preferredNode)
+                    ) {
+                        const preferredId = this.getNodeId(preferredNode);
+                        if (preferredId && !seenIds.has(preferredId)) {
+                            seenIds.add(preferredId);
+                            candidates.push({
+                                nodeId: preferredId,
+                                node: preferredNode,
+                            });
+                        }
+                    }
+
+                    const remainingReady: Array<{
+                        nodeId: string;
+                        node: QuaverNode;
+                        penalty: number;
+                    }> = [];
                     for (const [id, node] of this.nodes.entries()) {
-                        if (id !== failedNodeId && this.isNodeReady(node)) {
-                            newNode = node;
+                        if (seenIds.has(id) || !this.isNodeReady(node)) continue;
+                        remainingReady.push({
+                            nodeId: id,
+                            node,
+                            penalty: Penalties.calculate(node),
+                        });
+                    }
+                    remainingReady.sort((a, b): number => a.penalty - b.penalty);
+                    for (const entry of remainingReady) {
+                        candidates.push({ nodeId: entry.nodeId, node: entry.node });
+                    }
+
+                    if (candidates.length === 0) {
+                        logger.warn({
+                            message: `Cannot migrate player for guild ${guild.id}: no suitable node available`,
+                            label: 'Lavalink',
+                        });
+                        continue;
+                    }
+
+                    let migrated = false;
+                    for (const candidate of candidates) {
+                        const ok = await this.transferPlayerToNode(
+                            player,
+                            failedNodeId,
+                            failedNode,
+                            candidate.nodeId,
+                            candidate.node,
+                            true,
+                        );
+                        if (ok) {
+                            migrated = true;
                             break;
                         }
                     }
-                }
 
-                if (!newNode || newNode === failedNode) {
-                    logger.warn(`Cannot migrate player for guild ${player.guildId}: no suitable node available`);
-                    continue;
-                }
-
-                // Save current player state
-                const queue = player.queue;
-                const currentTrack = queue.current;
-                const position = player.position;
-                const volume = player.volume;
-                const paused = player.paused;
-                const filters = player.filters;
-
-                // Remove from failed node's player cache
-                failedNode.players.cache.delete(player.guildId);
-
-                // Create new player on the new node
-                const newPlayer = newNode.players.create(guild);
-
-                // Update cluster's guild-to-node mapping
-                const newNodeId = Array.from(this.nodes.entries())
-                    .find(([, n]: [string, QuaverNode]): boolean => n === newNode)?.[0];
-                if (newNodeId) {
-                    this.players['guildNodeMap'].set(player.guildId, newNodeId);
-                }
-
-                // Reconnect to voice
-                await newPlayer.connect(player.voiceChannelId);
-
-                // Restore queue
-                if (currentTrack) {
-                    queue.tracks.unshift(currentTrack);
-                }
-                for (const track of queue.tracks) {
-                    newPlayer.queue.add(track);
-                }
-
-                // Restore filters
-                if (filters) {
-                    await newPlayer.setFilters(filters);
-                }
-
-                // Restore volume
-                if (volume !== 100) {
-                    await newPlayer.setVolume(volume);
-                }
-
-                // Start playback from saved position
-                if (currentTrack && newPlayer.queue.tracks.length > 0) {
-                    await newPlayer.play();
-                    if (position > 0) {
-                        await newPlayer.seek(position);
+                    if (!migrated) {
+                        logger.error({
+                            message: `Failed to migrate player for guild ${guild.id} from ${failedNodeId} to any healthy node`,
+                            label: 'Lavalink',
+                        });
                     }
-                    if (paused) {
-                        await newPlayer.pause(true);
-                    }
-                }
-
-                // Notify the user about migration
-                const textChannel = guild.channels.cache.get(player.textChannelId);
-                if (textChannel?.isTextBased()) {
-                    const wrappedGuild = await QuaverGuild.wrap(guild);
-                    const silentMessages =
-                        (await wrappedGuild.settings.get<boolean>('silentmessages')) ?? true;
-                    await textChannel.send({
-                        content: this.client.locale(guild.id, 'MUSIC.NODE_MIGRATION'),
-                        flags: silentMessages
-                            ? [MessageFlags.SuppressNotifications]
-                            : undefined,
+                } catch (error) {
+                    logger.error({
+                        message: `Failed to migrate player for guild ${player.guild?.id ?? player.id}`,
+                        label: 'Lavalink',
+                        error,
                     });
                 }
+            }
+        } finally {
+            this.migratingNodes.delete(failedNodeId);
+        }
+    }
 
-                logger.info(`Successfully migrated player for guild ${player.guildId} from ${failedNodeId} to ${newNodeId}`);
-            } catch (error) {
-                logger.error(`Failed to migrate player for guild ${player.guildId}:`, error);
+    private async recoverPlayersOnNode(nodeId: string, node: QuaverNode): Promise<void> {
+        if (this.migratingNodes.has(nodeId)) return;
+        this.migratingNodes.add(nodeId);
+
+        try {
+            const activePlayers = Array.from(node.players.cache.values());
+            if (activePlayers.length === 0) return;
+
+            logger.info({
+                message: `Re-syncing ${activePlayers.length} player(s) on node ${nodeId} after non-resumed reconnect`,
+                label: 'Lavalink',
+            });
+
+            for (const player of activePlayers) {
+                try {
+                    const ok = await this.transferPlayerToNode(
+                        player,
+                        nodeId,
+                        node,
+                        nodeId,
+                        node,
+                        false,
+                    );
+                    if (!ok) {
+                        logger.warn({
+                            message: `Failed to re-sync player for guild ${player.guild?.id ?? player.id} on ${nodeId}`,
+                            label: 'Lavalink',
+                        });
+                    }
+                } catch (error) {
+                    logger.error({
+                        message: `Error re-syncing player for guild ${player.guild?.id ?? player.id} on ${nodeId}`,
+                        label: 'Lavalink',
+                        error,
+                    });
+                }
+            }
+        } finally {
+            this.migratingNodes.delete(nodeId);
+        }
+    }
+
+    private async migrateOrphanedPlayers(): Promise<void> {
+        for (const [nodeId, node] of this.nodes.entries()) {
+            if (
+                node.ws?.state === LavalinkWSClientState.Idle &&
+                !node.ws.active &&
+                node.players.cache.size > 0
+            ) {
+                await this.migratePlayersFromNode(nodeId, node);
             }
         }
     }
@@ -321,10 +617,14 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * @param region - The Discord rtcRegion (e.g., "singapore")
      * @param regionPrefix - The Discord media endpoint region prefix (e.g., "c-sin"), used for affinity when rtcRegion is null
      */
-    getNodeForRegion(region?: string | null, regionPrefix?: string | null): QuaverNode | undefined {
+    getNodeForRegion(
+        region?: string | null,
+        regionPrefix?: string | null,
+        excludeNodeId?: string,
+    ): QuaverNode | undefined {
         // Try affinity-based selection first if enabled and region is specified
         if (region && this.regionAffinity && settings.regionAffinity?.enabled) {
-            const affinityNode = this.selectNodeByAffinity(region);
+            const affinityNode = this.selectNodeByAffinity(region, excludeNodeId);
             if (affinityNode) {
                 return affinityNode;
             }
@@ -332,7 +632,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
 
         // If no rtcRegion but we have a region prefix from historical data, use affinity-based selection
         if (!region && regionPrefix && this.regionAffinity && settings.regionAffinity?.enabled) {
-            const affinityNode = this.selectNodeByRegionPrefix(regionPrefix);
+            const affinityNode = this.selectNodeByRegionPrefix(regionPrefix, excludeNodeId);
             if (affinityNode) {
                 return affinityNode;
             }
@@ -340,7 +640,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
 
         // If no region specified, use penalty-based load balancing across all nodes
         if (!region) {
-            return this.getNextAvailableNode();
+            return this.getNextAvailableNode(excludeNodeId);
         }
 
         // Find nodes that serve this region
@@ -349,6 +649,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
             // Collect all ready nodes for this region
             const readyNodes: QuaverNode[] = [];
             for (const nodeId of nodeIds) {
+                if (nodeId === excludeNodeId) continue;
                 const node = this.nodes.get(nodeId);
                 if (node && this.isNodeReady(node)) {
                     readyNodes.push(node);
@@ -362,7 +663,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
         }
 
         // Fallback to any available node
-        return this.getNextAvailableNode();
+        return this.getNextAvailableNode(excludeNodeId);
     }
 
     /**
@@ -370,16 +671,24 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * Only considers nodes that serve the specified target region.
      * Uses epsilon-greedy exploration to try nodes without affinity data.
      * @param targetRegion - The Lavalink configured region to filter nodes by (e.g., "singapore")
+     * @param excludeNodeId - Optional node ID to exclude from selection
      * @returns The best node for the target region, or null if no affinity data available
      */
-    private selectNodeByAffinity(targetRegion: string | null): QuaverNode | null {
+    private selectNodeByAffinity(
+        targetRegion: string | null,
+        excludeNodeId?: string,
+    ): QuaverNode | null {
         if (!this.regionAffinity || !targetRegion) return null;
 
         const targetNodeIds = this.regionMap.get(targetRegion);
         if (!targetNodeIds || targetNodeIds.length === 0) return null;
 
-        const nodeAffinityMap = this.buildNodeAffinityMap(targetNodeIds);
-        const unexploredNodes = this.findUnexploredNodes(targetNodeIds, nodeAffinityMap);
+        const nodeAffinityMap = this.buildNodeAffinityMap(targetNodeIds, excludeNodeId);
+        const unexploredNodes = this.findUnexploredNodes(
+            targetNodeIds,
+            nodeAffinityMap,
+            excludeNodeId,
+        );
 
         // Epsilon-greedy: explore nodes without data with probability explorationRate
         const explorationRate = settings.regionAffinity?.explorationRate ?? 0.15;
@@ -409,9 +718,13 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * Used when rtcRegion is null but we have historical media endpoint data.
      * Uses epsilon-greedy exploration to try nodes without affinity data.
      * @param regionPrefix - The Discord media endpoint region prefix (e.g., "c-sin")
+     * @param excludeNodeId - Optional node ID to exclude from selection
      * @returns The best node for the region prefix, or null if no affinity data available
      */
-    private selectNodeByRegionPrefix(regionPrefix: string): QuaverNode | null {
+    private selectNodeByRegionPrefix(
+        regionPrefix: string,
+        excludeNodeId?: string,
+    ): QuaverNode | null {
         if (!this.regionAffinity) return null;
 
         // Find all nodes that have affinity data for this region prefix
@@ -420,6 +733,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
 
         for (const affinityData of this.affinityCache.values()) {
             if (affinityData.regionPrefix !== regionPrefix) continue;
+            if (affinityData.nodeId === excludeNodeId) continue;
 
             const node = this.nodes.get(affinityData.nodeId);
             if (!node || !this.isNodeReady(node)) continue;
@@ -432,7 +746,11 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
             }
         }
 
-        const unexploredNodes = this.findUnexploredNodesForRegionPrefix(allNodeIds, regionPrefix);
+        const unexploredNodes = this.findUnexploredNodesForRegionPrefix(
+            allNodeIds,
+            regionPrefix,
+            excludeNodeId,
+        );
 
         // Epsilon-greedy: explore nodes without data with probability explorationRate
         const explorationRate = settings.regionAffinity?.explorationRate ?? 0.15;
@@ -461,15 +779,19 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * These are candidates for exploration to build up affinity data.
      * @param targetNodeIds - Node IDs that serve the target region
      * @param nodeAffinityMap - Map of nodes with existing affinity data
+     * @param excludeNodeId - Optional node ID to exclude from selection
      * @returns Array of ready nodes without affinity data
      */
     private findUnexploredNodes(
         targetNodeIds: string[],
-        nodeAffinityMap: Map<string, { node: QuaverNode; minPing: number }>
+        nodeAffinityMap: Map<string, { node: QuaverNode; minPing: number }>,
+        excludeNodeId?: string,
     ): QuaverNode[] {
         const unexplored: QuaverNode[] = [];
 
         for (const nodeId of targetNodeIds) {
+            if (nodeId === excludeNodeId) continue;
+
             // Skip if we already have affinity data for this node
             if (nodeAffinityMap.has(nodeId)) continue;
 
@@ -487,15 +809,19 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * These are candidates for exploration to build up affinity data.
      * @param allNodeIds - All available node IDs
      * @param regionPrefix - The region prefix to check for
+     * @param excludeNodeId - Optional node ID to exclude from selection
      * @returns Array of ready nodes without affinity data for this region prefix
      */
     private findUnexploredNodesForRegionPrefix(
         allNodeIds: string[],
-        regionPrefix: string
+        regionPrefix: string,
+        excludeNodeId?: string,
     ): QuaverNode[] {
         const unexplored: QuaverNode[] = [];
 
         for (const nodeId of allNodeIds) {
+            if (nodeId === excludeNodeId) continue;
+
             const node = this.nodes.get(nodeId);
             if (!node || !this.isNodeReady(node)) continue;
 
@@ -527,13 +853,16 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * Builds a map of nodes with their minimum ping for the target region.
      * Tracks minimum ping across all region prefixes to avoid skewing from fallback usage.
      */
-    private buildNodeAffinityMap(targetNodeIds: string[]): Map<string, { node: QuaverNode; minPing: number }> {
+    private buildNodeAffinityMap(
+        targetNodeIds: string[],
+        excludeNodeId?: string,
+    ): Map<string, { node: QuaverNode; minPing: number }> {
         const nodeAffinityMap = new Map<string, { node: QuaverNode; minPing: number }>();
 
         for (const affinityData of this.affinityCache.values()) {
             const { nodeId, avgPing } = affinityData;
 
-            if (!targetNodeIds.includes(nodeId)) continue;
+            if (nodeId === excludeNodeId || !targetNodeIds.includes(nodeId)) continue;
 
             const node = this.nodes.get(nodeId);
             if (!node || !this.isNodeReady(node)) continue;
@@ -595,25 +924,27 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
     }
 
     /**
-     * Check if a node is ready (WebSocket connected)
+     * Check if a node is ready (WebSocket connected and session active)
      */
-    private isNodeReady(node: QuaverNode): boolean {
-        // Access the ws.state from the node with optional chaining
-        // LavalinkWSClientState.Ready = 2
-        return node.ws?.state === 2;
+    isNodeReady(node: QuaverNode): boolean {
+        return (
+            node.ws?.state === LavalinkWSClientState.Ready &&
+            node.ws.active &&
+            node.ws.session !== null
+        );
     }
 
     /**
      * Get the best available node using penalty-based load balancing.
      * Considers CPU load, player count, and frame statistics to select optimal node.
      */
-    private getNextAvailableNode(): QuaverNode | undefined {
-        const nodeArray = Array.from(this.nodes.values());
-        if (nodeArray.length === 0) return undefined;
+    private getNextAvailableNode(excludeNodeId?: string): QuaverNode | undefined {
+        if (this.nodes.size === 0) return undefined;
 
         // Collect all ready nodes
         const readyNodes: QuaverNode[] = [];
-        for (const node of nodeArray) {
+        for (const [nodeId, node] of this.nodes.entries()) {
+            if (nodeId === excludeNodeId) continue;
             if (this.isNodeReady(node)) {
                 readyNodes.push(node);
             }
@@ -683,6 +1014,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * Connect all nodes
      */
     connect(options?: { userId?: string; force?: boolean }): void {
+        this.disconnecting = false;
         for (const node of this.nodes.values()) {
             node.connect(options);
         }
@@ -692,6 +1024,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
      * Disconnect all nodes and clean up resources
      */
     disconnect(): void {
+        this.disconnecting = true;
         // Clear pruning interval
         if (this.pruneInterval) {
             clearInterval(this.pruneInterval);

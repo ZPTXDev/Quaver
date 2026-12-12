@@ -12,6 +12,7 @@ import {
     type InteractionHandlerMapsFlat,
 } from './interactions';
 import { ConnectionHealthMonitor, QuaverNode, QuaverCluster, RegionAffinity } from './music';
+import { logger } from './logger';
 import type { UpdateHandler } from './UpdateHandler';
 import { settings } from './util';
 
@@ -45,7 +46,10 @@ export class QuaverClient extends Client {
                     node,
                 ): {
                     info: { host: string; port: number; auth: string; tls: boolean };
-                    ws: { reconnecting: { delay: number; tries: number } };
+                    ws: {
+                        reconnecting: { delay: number; tries: number };
+                        resuming: { timeout: number };
+                    };
                     region: string;
                 } => ({
                     info: {
@@ -129,11 +133,19 @@ export class QuaverClient extends Client {
                 if (this.updateHandler?.restartInProgress) {
                     return false;
                 }
-                // Capture media server endpoint for health monitoring
-                // Get the node ID from the player manager
-                const nodeId = this.music!.players.getNodeIdForGuild(payload.guild_id);
-                this.connectionHealth.updateMediaEndpoint(payload.endpoint ?? null, nodeId);
-                return this.music!.players.handleVoiceUpdate(payload);
+                try {
+                    // Capture media server endpoint for health monitoring
+                    // Get the node ID from the player manager
+                    const nodeId = this.music!.players.getNodeIdForGuild(payload.guild_id);
+                    this.connectionHealth.updateMediaEndpoint(payload.endpoint ?? null, nodeId);
+                    return await this.music!.players.handleVoiceUpdate(payload);
+                } catch (error) {
+                    logger.warn({
+                        message: `Failed to handle VoiceServerUpdate for guild ${payload.guild_id}: ${error instanceof Error ? error.message : String(error)}`,
+                        label: 'Lavalink',
+                    });
+                    return false;
+                }
             },
         );
         this.ws.on(
@@ -143,7 +155,15 @@ export class QuaverClient extends Client {
                 if (this.updateHandler?.restartInProgress) {
                     return false;
                 }
-                return this.music!.players.handleVoiceUpdate(payload);
+                try {
+                    return await this.music!.players.handleVoiceUpdate(payload);
+                } catch (error) {
+                    logger.warn({
+                        message: `Failed to handle VoiceStateUpdate for guild ${payload.guild_id}: ${error instanceof Error ? error.message : String(error)}`,
+                        label: 'Lavalink',
+                    });
+                    return false;
+                }
             },
         );
     }

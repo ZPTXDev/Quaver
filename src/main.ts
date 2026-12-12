@@ -23,7 +23,7 @@ import { QuaverGuild, type WhitelistedFeatures, WhitelistStatus, type Initialize
 import type { InteractionHandlerMapsFlat } from './lib/interactions';
 import { setLocales } from './lib/locales';
 import { logger } from './lib/logger';
-import type { QuaverNode, QuaverPlayer } from './lib/music';
+import { QuaverCluster, type QuaverNode, type QuaverPlayer } from './lib/music';
 import { startup, updateHandler } from './lib/state';
 import {
     loadVersion,
@@ -750,7 +750,10 @@ const requiredPlugins = [
     'youtube-plugin',
     'java-lyrics-plugin',
 ];
-const info = await client.music.api.info();
+const info =
+    client.music instanceof QuaverCluster
+        ? await client.music.fetchNodeInfo()
+        : await client.music.api.info();
 if (
     info.plugins.length === 0 ||
     !requiredPlugins.every(

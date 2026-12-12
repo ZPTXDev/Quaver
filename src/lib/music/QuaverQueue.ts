@@ -77,6 +77,9 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
     /** Custom data storage */
     data: Record<string, unknown> = {};
 
+    /** Suppresses the next trackStart re-emission (used during node migration) */
+    suppressNextTrackStart = false;
+
     constructor(player: QuaverPlayer) {
         super();
         this.player = player;
@@ -90,6 +93,10 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         // Listen to Player events and re-emit them as Queue events
         // This ensures Node events are fired with the queue as the first argument
         player.on('trackStart', (): void => {
+            if (this.suppressNextTrackStart) {
+                this.suppressNextTrackStart = false;
+                return;
+            }
             if (!this.current) {
                 return;
             }
@@ -101,6 +108,7 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         });
 
         player.on('trackEnd', async (track, reason): Promise<void> => {
+            this.suppressNextTrackStart = false;
             if (!track) {
                 return;
             }
@@ -181,6 +189,7 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
      * @returns True if a track was started, false if queue is empty
      */
     async next(force = false): Promise<boolean> {
+        this.suppressNextTrackStart = false;
         // Handle loop logic (skip for ad tracks and when not forced)
         const isCurrentAd = this.current && this.player.isAdTrack(this.current);
         
