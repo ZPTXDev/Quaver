@@ -20,10 +20,17 @@ export default {
         reason: 'cleanup' | 'finished' | 'loadFailed' | 'replaced' | 'stopped',
     ): Promise<void> {
         // Consume recovery ownership before the first await so a replayed trackStart cannot clear it first
-        const isRecoveringEnd =
+        const recovery = queue.player.memory.recoveringTrack;
+        const matchesRecoveryTrack =
+            Boolean(recovery) &&
+            recovery.encoded === track.encoded &&
+            (recovery.id === undefined ||
+                track.id === undefined ||
+                recovery.id === track.id);
+        if (
             (reason === 'loadFailed' || reason === 'replaced') &&
-            Boolean(queue.player.memory.recoveringTrack);
-        if (isRecoveringEnd) {
+            matchesRecoveryTrack
+        ) {
             delete queue.player.memory.recoveringTrack;
             return;
         }

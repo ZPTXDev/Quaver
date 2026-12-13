@@ -168,7 +168,11 @@ export class QuaverPlayer<
         // Track failure handling
         failureCount?: number;
         userStopped?: boolean;
-        recoveringTrack?: boolean;
+        recoveringTrack?: {
+            token: symbol;
+            id?: string;
+            encoded: string;
+        };
         // Advertisement state
         adPlaytimeMs: number;
         preAdPlaytimeMs?: number;

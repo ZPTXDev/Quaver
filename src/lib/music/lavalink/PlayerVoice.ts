@@ -27,6 +27,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
     server: VoiceState | null = null;
     voiceUpdate: StoredVoiceUpdate = {};
     private submittedVoiceKey: string | null = null;
+    private submissionSeq = 0;
 
     constructor(player: LavalinkPlayer) {
         super();
@@ -39,6 +40,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
     ): this {
         this.voiceUpdate = {};
         this.submittedVoiceKey = null;
+        this.submissionSeq++;
         const channelId = channel ? getId(channel) : null;
         this.player.node.emit('debug', {
             system: 'player',
@@ -95,6 +97,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
             this.voiceUpdate.event?.endpoint &&
             this.voiceUpdate.sessionId
         ) {
+            const seq = ++this.submissionSeq;
             this.player.node.emit('debug', {
                 system: 'player',
                 subsystem: 'voice',
@@ -109,8 +112,10 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
                     channelId: this.channelId,
                 },
             });
-            this.submittedVoiceKey = voiceKey;
-            this.player.patch(data);
+            if (this.submissionSeq === seq) {
+                this.submittedVoiceKey = voiceKey;
+                this.player.patch(data);
+            }
         }
 
         return true;
@@ -123,6 +128,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
                 this.channelId = null;
                 this.voiceUpdate = {};
                 this.submittedVoiceKey = null;
+                this.submissionSeq++;
             }
             return;
         }

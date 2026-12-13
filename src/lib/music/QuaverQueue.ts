@@ -116,7 +116,11 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
         player.on('trackEnd', async (track, reason): Promise<void> => {
             if (
                 reason !== 'replaced' &&
-                !(reason === 'loadFailed' && this.player.memory.recoveringTrack)
+                !(
+                    reason === 'loadFailed' &&
+                    this.player.memory.recoveringTrack?.encoded ===
+                        track?.encoded
+                )
             ) {
                 this.suppressNextTrackStart = false;
             }
@@ -241,16 +245,19 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
         }
 
         // Get next track
-        const next = this.tracks.shift();
+        let next = this.tracks.shift();
         if (!next) {
             // Stop active playback before committing an empty queue (e.g., failed stuck recovery)
             if (this.player.playing || this.player.track !== null) {
                 await this.player.stop();
+                next = this.tracks.shift();
             }
-            // Queue is empty - reset current and emit finish event
-            this.current = null;
-            this.emit('finish');
-            return false;
+            if (!next) {
+                // Queue is empty - reset current and emit finish event
+                this.current = null;
+                this.emit('finish');
+                return false;
+            }
         }
 
         // Update current and play

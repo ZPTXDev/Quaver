@@ -50,8 +50,14 @@ export default {
                     currentPosition > 10000));
 
         // Mark recovery synchronously before any await so an in-flight loadFailed event is suppressed
+        let recoveryToken: symbol | undefined;
         if (currentTrack && (isPostPauseException || isRecoverable)) {
-            player.memory.recoveringTrack = true;
+            recoveryToken = Symbol('trackExceptionRecovery');
+            player.memory.recoveringTrack = {
+                token: recoveryToken,
+                id: currentTrack.id,
+                encoded: currentTrack.encoded,
+            };
         }
 
         const guild = await QuaverGuild.wrap(player.guild);
@@ -78,7 +84,9 @@ export default {
             player.queue.current?.id !== currentTrack.id ||
             player.queue.current?.encoded !== currentTrack.encoded
         ) {
-            delete player.memory.recoveringTrack;
+            if (player.memory.recoveringTrack?.token === recoveryToken) {
+                delete player.memory.recoveringTrack;
+            }
             return;
         }
 
@@ -108,8 +116,15 @@ export default {
             );
             return;
         } catch (error) {
-            delete player.memory.recoveringTrack;
-            player.queue.suppressNextTrackStart = false;
+            if (player.memory.recoveringTrack?.token === recoveryToken) {
+                delete player.memory.recoveringTrack;
+            }
+            if (
+                !player.memory.recoveringTrack ||
+                player.memory.recoveringTrack.token === recoveryToken
+            ) {
+                player.queue.suppressNextTrackStart = false;
+            }
             logger.error(
                 isPostPauseException
                     ? `[G ${guild.id}] Failed to recover from post-pause exception:`

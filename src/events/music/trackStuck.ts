@@ -42,12 +42,17 @@ export default {
         // Try to recover by re-playing the track from the current position
         const recoverPosition =
             currentPosition > 5000 ? currentPosition - 5000 : currentPosition;
+        const recoveryToken = Symbol('trackStuckRecovery');
         try {
             logger.info(
                 `[G ${guild.id}] Attempting to recover stuck track at position ${currentPosition}ms`,
             );
 
-            player.memory.recoveringTrack = true;
+            player.memory.recoveringTrack = {
+                token: recoveryToken,
+                id: currentTrack.id,
+                encoded: currentTrack.encoded,
+            };
             player.queue.suppressNextTrackStart = true;
             await player.play(
                 currentTrack,
@@ -56,8 +61,15 @@ export default {
 
             logger.info(`[G ${guild.id}] Successfully recovered stuck track`);
         } catch (error) {
-            delete player.memory.recoveringTrack;
-            player.queue.suppressNextTrackStart = false;
+            if (player.memory.recoveringTrack?.token === recoveryToken) {
+                delete player.memory.recoveringTrack;
+            }
+            if (
+                !player.memory.recoveringTrack ||
+                player.memory.recoveringTrack.token === recoveryToken
+            ) {
+                player.queue.suppressNextTrackStart = false;
+            }
             // Recovery failed - skip to next track
             logger.error(
                 `[G ${guild.id}] Failed to recover stuck track, skipping:`,

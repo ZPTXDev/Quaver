@@ -56,11 +56,11 @@ export class LavalinkHTTPError extends Error {
 export class LavalinkAPIError extends LavalinkHTTPError {
     readonly data: LavalinkErrorResponse;
 
-    constructor(data: LavalinkErrorResponse) {
+    constructor(data: LavalinkErrorResponse, httpStatus?: number) {
         super(`${data.path} returned ${data.status}: ${data.message}`, {
             cause: data.trace,
             reason: 'LAVALINK',
-            status: data.status,
+            status: httpStatus ?? data.status,
         });
         this.data = data;
     }
@@ -79,10 +79,7 @@ export function isLavalinkAPIError(value: unknown): value is LavalinkAPIError {
 }
 
 export function isNotFoundError(value: unknown): boolean {
-    return (
-        (isLavalinkAPIError(value) && value.data.status === 404) ||
-        (isLavalinkHTTPError(value) && value.status === 404)
-    );
+    return isLavalinkHTTPError(value) && value.status === 404;
 }
 
 function isLavalinkErrorResponse(
@@ -226,7 +223,7 @@ export class LavalinkHttpClient extends TypedEventEmitter<LavalinkHttpClientEven
         }
 
         if (isLavalinkErrorResponse(data)) {
-            const error = new LavalinkAPIError(data);
+            const error = new LavalinkAPIError(data, response.status);
             this.statistics.failed++;
             this.emit('request', {
                 type: 'fail',

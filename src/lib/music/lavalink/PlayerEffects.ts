@@ -4,6 +4,7 @@ import type { Filters, PlayerEffect } from './types';
 export class PlayerEffects {
     readonly player: LavalinkPlayer;
     private effects: Map<string, Filters> = new Map();
+    private effectQueue: Promise<unknown> = Promise.resolve();
 
     constructor(player: LavalinkPlayer) {
         this.player = player;
@@ -34,39 +35,53 @@ export class PlayerEffects {
         }
     }
 
-    async clear(): Promise<boolean> {
-        if (this.isEmpty) {
-            return false;
-        }
-        await this.applyMap(new Map());
-        this.effects.clear();
-        return true;
-    }
-
-    async toggle(effect: PlayerEffect): Promise<boolean> {
-        const enable = !this.effects.has(effect.id);
-        const nextEffects = new Map(this.effects);
-        if (enable) {
-            const filterKeys = this.getFilterTypes(effect);
-            for (const existing of this.all) {
-                const conflicts = this.getFilterTypes(existing).some(
-                    (key): boolean => filterKeys.includes(key),
-                );
-                if (conflicts) {
-                    nextEffects.delete(existing.id);
-                }
+    clear(): Promise<boolean> {
+        return this.enqueue(async (): Promise<boolean> => {
+            if (this.isEmpty) {
+                return false;
             }
-            nextEffects.set(effect.id, effect.filters);
-        } else {
-            nextEffects.delete(effect.id);
-        }
-        await this.applyMap(nextEffects);
-        this.effects = nextEffects;
-        return enable;
+            await this.applyMap(new Map());
+            this.effects.clear();
+            return true;
+        });
     }
 
-    async apply(): Promise<void> {
-        await this.applyMap(this.effects);
+    toggle(effect: PlayerEffect): Promise<boolean> {
+        return this.enqueue(async (): Promise<boolean> => {
+            const enable = !this.effects.has(effect.id);
+            const nextEffects = new Map(this.effects);
+            if (enable) {
+                const filterKeys = this.getFilterTypes(effect);
+                for (const existing of this.all) {
+                    const conflicts = this.getFilterTypes(existing).some(
+                        (key): boolean => filterKeys.includes(key),
+                    );
+                    if (conflicts) {
+                        nextEffects.delete(existing.id);
+                    }
+                }
+                nextEffects.set(effect.id, effect.filters);
+            } else {
+                nextEffects.delete(effect.id);
+            }
+            await this.applyMap(nextEffects);
+            this.effects = nextEffects;
+            return enable;
+        });
+    }
+
+    apply(): Promise<void> {
+        return this.enqueue(async (): Promise<void> => {
+            await this.applyMap(this.effects);
+        });
+    }
+
+    private enqueue<T>(task: () => Promise<T>): Promise<T> {
+        const next = this.effectQueue.then(task, task);
+        this.effectQueue = next.catch((): void => {
+            void 0;
+        });
+        return next;
     }
 
     private async applyMap(effectMap: Map<string, Filters>): Promise<void> {
