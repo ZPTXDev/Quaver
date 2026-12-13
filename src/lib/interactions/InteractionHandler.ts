@@ -130,7 +130,7 @@ export class InteractionHandler {
     ): void {
         const type = this.getInteractionType(interaction);
         const friendlyType = `${type.charAt(0).toUpperCase()}${type.slice(1, -1)}`;
-        let prefix = '';
+        let prefix: string;
         if (interaction.isCommand() || interaction.isAutocomplete()) {
             prefix = `/${interaction.commandName}${
                 interaction.options.data.length > 0
