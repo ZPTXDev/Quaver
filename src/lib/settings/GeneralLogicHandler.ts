@@ -1,4 +1,4 @@
-import { ForceType, MessageOptionsBuilderType } from '#src/lib';
+import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { checkLocaleCompletion, Language } from '#src/lib/locales';
@@ -15,7 +15,8 @@ import {
     StringSelectMenuBuilder,
 } from 'discord.js';
 import { readdirSync } from 'node:fs';
-import { SettingsCategory, SettingsRenderer } from '.';
+import { SettingsRenderer } from './SettingsRenderer';
+import { SettingsCategory } from './types';
 
 export class GeneralLogicHandler {
     public static async handleButtonPress(

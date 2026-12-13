@@ -1,4 +1,4 @@
-import { settings } from '#src/lib/util';
+import { settings } from '#src/lib/util/settings';
 import {
     addColors,
     createLogger,

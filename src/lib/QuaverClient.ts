@@ -4,7 +4,7 @@ import { readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Server } from 'socket.io';
-import { MessageOptionsBuilderType } from '.';
+import { MessageOptionsBuilderType } from './ReplyHandler';
 import type { EventHandler } from './builders';
 import { QuaverGuild } from './guild';
 import {

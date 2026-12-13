@@ -1,5 +1,5 @@
-export * from './AutocompleteHandler';
 export * from './BaseHandler';
+export * from './AutocompleteHandler';
 export * from './ButtonHandler';
 export * from './ChatInputCommandHandler';
 export * from './EventHandler';

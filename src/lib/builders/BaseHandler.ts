@@ -1,6 +1,6 @@
 import type { QuaverClient } from '#src/lib';
 import type { AllInteractions, ComponentInteractions, } from '#src/lib/interactions';
-import { Check } from '#src/lib/util';
+import { Check } from '#src/lib/util/constants';
 import { GuildMember, type Snowflake } from 'discord.js';
 import type {
     AcceptedEventTypes,

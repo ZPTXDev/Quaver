@@ -5,12 +5,12 @@ import {
     type Identifiable,
     LavalinkPlayerManager,
 } from './lavalink';
+import type { QuaverNode } from './QuaverNode';
 import {
     QUAVER_EFFECTS,
-    type QuaverNode,
     QuaverPlayer,
     type QuaverPlayerJSON,
-} from '.';
+} from './QuaverPlayer';
 
 export class QuaverPlayerManager<
     TNode extends QuaverNode = QuaverNode,
