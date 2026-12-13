@@ -124,8 +124,8 @@ devDependencies:
     specifier: ^10.16.0
     version: 10.16.0
   eslint-config-prettier:
-    specifier: ^10.1.9
-    version: 10.1.9(eslint@10.16.0)
+    specifier: ^10.2.0
+    version: 10.2.0(eslint@10.16.0)
   fast-glob:
     specifier: ^3.3.3
     version: 3.3.3
@@ -1053,6 +1053,10 @@ packages:
 
   /@rolldown/pluginutils@1.1.0:
     resolution: {integrity: sha512-K+NU2HDCEem4sClgHH4ZZXwdJeNFkJo+hRk479DIwdIviAPN2hFJH1KHHwg8CxHQXvi0M5XY4deTXINfIiSG6w==}
+    dev: true
+
+  /@rolldown/pluginutils@1.1.2:
+    resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
     dev: true
 
   /@sapphire/async-queue@1.5.5:
@@ -2183,8 +2187,8 @@ packages:
     engines: {node: '>=10'}
     dev: true
 
-  /eslint-config-prettier@10.1.9(eslint@10.16.0):
-    resolution: {integrity: sha512-JnOR0K4u67CWOiSS3vaduGlLUWS32lGiyglMIV6AyvK9DBRpS+QhR2ESKaUe2eWGRsdVmrxy77yaOk2hzDa4Bg==}
+  /eslint-config-prettier@10.2.0(eslint@10.16.0):
+    resolution: {integrity: sha512-cHIX3FC55lfB6ZTW6Gim/z4/y5kXu+GMGvlU8TJ6QzZFMs3M4SPiUvTx1jp8F7lE/hPv0pXAB3J7AcBo/DINvA==}
     hasBin: true
     peerDependencies:
       eslint: '>=7.0.0'
@@ -3957,7 +3961,7 @@ packages:
     hasBin: true
     dependencies:
       '@oxc-project/types': 0.161.0
-      '@rolldown/pluginutils': 1.1.0
+      '@rolldown/pluginutils': 1.1.2
     optionalDependencies:
       '@rolldown/binding-android-arm-eabi': 1.4.0
       '@rolldown/binding-android-arm64': 1.4.0
