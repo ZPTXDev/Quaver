@@ -1,9 +1,13 @@
 import { logger } from '#src/lib/logger';
 import type { QuaverNode } from './QuaverNode';
 import type { QuaverPlayer, QuaverPlayerJSON } from './QuaverPlayer';
-import type { FetchOptions, PlayerManager } from 'lavaclient';
-import type { VoiceServerUpdate, VoiceStateUpdate } from 'lavaclient/dist/playerVoice';
-import type { Identifiable } from 'lavaclient/dist/tools';
+import type {
+    FetchOptions,
+    Identifiable,
+    PlayerManager,
+    VoiceServerUpdate,
+    VoiceStateUpdate,
+} from './lavalink';
 import type { QuaverCluster } from './QuaverCluster';
 import type { Guild, VoiceBasedChannel } from 'discord.js';
 

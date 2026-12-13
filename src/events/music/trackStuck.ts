@@ -40,26 +40,22 @@ export default {
         }
 
         // Try to recover by re-playing the track from the current position
+        const recoverPosition =
+            currentPosition > 5000 ? currentPosition - 5000 : currentPosition;
         try {
             logger.info(
                 `[G ${guild.id}] Attempting to recover stuck track at position ${currentPosition}ms`,
             );
 
-            // Stop the stuck track
-            await player.stop();
-
-            // Re-play the track from the last known position
-            await player.play(currentTrack);
-
-            // Seek to the position where it got stuck (with a small buffer back)
-            if (currentPosition > 5000) {
-                await player.seek(currentPosition - 5000);
-            } else if (currentPosition > 0) {
-                await player.seek(currentPosition);
-            }
+            player.queue.suppressNextTrackStart = true;
+            await player.play(
+                currentTrack,
+                recoverPosition > 0 ? { position: recoverPosition } : {},
+            );
 
             logger.info(`[G ${guild.id}] Successfully recovered stuck track`);
         } catch (error) {
+            player.queue.suppressNextTrackStart = false;
             // Recovery failed - skip to next track
             logger.error(
                 `[G ${guild.id}] Failed to recover stuck track, skipping:`,
@@ -75,8 +71,7 @@ export default {
             );
 
             // Skip to next track
-            await player.queue.skip();
-            await player.queue.start(true);
+            await player.queue.next(true);
         }
     },
 };

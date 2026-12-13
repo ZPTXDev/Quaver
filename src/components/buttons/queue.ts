@@ -1,8 +1,8 @@
 import { ForceType, MessageOptionsBuilderType } from '#src/lib';
 import { ButtonHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
+import type { Song } from '#src/lib/music';
 import { cleanURIForMarkdown, settings, acceptableSources } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import { msToTime, msToTimeString, paginate } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,

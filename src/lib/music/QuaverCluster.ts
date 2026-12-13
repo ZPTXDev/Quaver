@@ -1,12 +1,12 @@
 import type { QuaverClient } from '#src/lib';
-import { TypedEmitter } from 'tiny-typed-emitter';
-import type { NodeOptions, NodeEvents } from 'lavaclient';
-import { LavalinkWSClientState } from 'lavalink-ws-client';
-import type {
-    RESTGetAPINodeInfoResult,
-    RESTPatchAPIPlayerJSONBody,
-} from 'lavalink-protocol';
-import { QuaverNode } from './QuaverNode';
+import {
+    LavalinkWSClientState,
+    type NodeOptions,
+    type RESTGetAPINodeInfoResult,
+    type RESTPatchAPIPlayerJSONBody,
+    TypedEventEmitter,
+} from './lavalink';
+import { QuaverNode, type QuaverNodeEvents } from './QuaverNode';
 import { ClusterPlayerManager } from './ClusterPlayerManager';
 import { Penalties } from './Penalties';
 import type { QuaverPlayer } from './QuaverPlayer';
@@ -32,7 +32,7 @@ export interface QuaverClusterOptions {
  * QuaverCluster manages multiple QuaverNode instances for multi-region Lavalink connectivity.
  * Provides region-aware node selection with automatic fallback to available nodes.
  */
-export class QuaverCluster extends TypedEmitter<NodeEvents> {
+export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
     readonly client: QuaverClient;
     readonly nodes: Map<string, QuaverNode>;
     readonly regionMap: Map<string, string[]>;
@@ -67,15 +67,12 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
 
             this.nodes.set(nodeId, node);
 
-            // Forward queue events from individual nodes to the cluster
-            node.on('trackStart', (player, track): void => {
-                this.emit('trackStart', player, track);
+            // Forward player exception/stuck events from individual nodes to the cluster
+            node.on('trackStuck', (player, data): void => {
+                this.emit('trackStuck', player, data);
             });
-            node.on('trackEnd', (player, track): void => {
-                this.emit('trackEnd', player, track);
-            });
-            node.on('queueFinish', (player): void => {
-                this.emit('queueFinish', player);
+            node.on('trackException', (player, data): void => {
+                this.emit('trackException', player, data);
             });
 
             // Handle WebSocket connection errors to prevent crashes
@@ -89,7 +86,6 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
             });
 
             node.ws.on('ready', (event): void => {
-                (node.ws as unknown as { reconnectTry: number }).reconnectTry = 0;
                 logger.info({
                     message: `Node ${nodeId} ready (resumed: ${event.resumed}, took: ${event.took}ms)`,
                     label: 'Lavalink',
@@ -253,14 +249,7 @@ export class QuaverCluster extends TypedEmitter<NodeEvents> {
             return false;
         }
 
-        const voiceUpdate = (
-            player.voice as unknown as {
-                voiceUpdate?: {
-                    event?: { token?: string; endpoint?: string };
-                    sessionId?: string;
-                };
-            }
-        ).voiceUpdate;
+        const voiceUpdate = player.voice.voiceUpdate;
         const voiceChannelId =
             player.voice.channelId ??
             player.voice.server?.channelId ??

@@ -12,7 +12,7 @@ import {
     type QuaverSong,
     settings,
 } from '#src/lib/util';
-import { LoopType } from '@lavaclient/plugin-queue';
+import { LoopType } from '#src/lib/music';
 import { msToTime, msToTimeString } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,
@@ -240,7 +240,7 @@ export default {
             let json;
             let lyrics: string | Error;
             try {
-                const response = await queue.player.client.music.rest.execute({
+                const response = await queue.player.node.rest.execute({
                     path: `/v4/sessions/${queue.player.api.session.id}/players/${guild.id}/track/lyrics`,
                     method: 'GET',
                 });

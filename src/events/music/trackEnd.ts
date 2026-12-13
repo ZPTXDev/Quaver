@@ -2,7 +2,7 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { data } from '#src/lib/data';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
-import { LoopType, type QuaverQueue } from '#src/lib/music';
+import { LoopType, mayStartNext, type QuaverQueue } from '#src/lib/music';
 import {
     getPremiumURL,
     getTrackMarkdownLocaleString,
@@ -10,7 +10,6 @@ import {
     settings,
 } from '#src/lib/util';
 import type { Collection, GuildMember, Snowflake } from 'discord.js';
-import { mayStartNext } from 'lavalink-protocol';
 
 export default {
     name: 'queueTrackEnd',
@@ -75,6 +74,10 @@ export default {
 
         // Handle load failures
         if (reason === 'loadFailed') {
+            if (queue.player.memory.recoveringTrack) {
+                delete queue.player.memory.recoveringTrack;
+                return;
+            }
             // If ad failed to load, skip silently
             if (isAdTrack) {
                 queue.player.memory.isAdPlaying = false;

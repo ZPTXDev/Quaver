@@ -2,8 +2,8 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { ChatInputCommandHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
 import { getLocaleString } from '#src/lib/locales';
+import { LoopType } from '#src/lib/music';
 import { Check, acceptableSources, getTrackMarkdownLocaleString, settings } from '#src/lib/util';
-import { LoopType } from '@lavaclient/plugin-queue';
 import { getBar, msToTime, msToTimeString } from '@zptxdev/zptx-lib';
 import { SlashCommandBuilder } from 'discord.js';
 

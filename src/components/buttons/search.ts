@@ -4,8 +4,8 @@ import { QuaverGuild } from '#src/lib/guild';
 import type { LocaleKey } from '#src/lib/locales';
 import { logger } from '#src/lib/logger';
 import { searchState, updateHandler } from '#src/lib/state';
+import type { Song } from '#src/lib/music';
 import { buildMessageOptions, Check, getTrackMarkdownLocaleString, type QuaverChannels, settings, acceptableSources, } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import { msToTime, msToTimeString } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,

@@ -1,3 +1,4 @@
+export * from './lavalink';
 export * from './ConnectionHealthMonitor';
 export * from './PlayerStateManager';
 export * from './QuaverCluster';

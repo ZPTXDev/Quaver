@@ -1,12 +1,17 @@
 import type { QuaverPlayer } from './QuaverPlayer';
 import type { QuaverChannels, QuaverSong } from '#src/lib/util';
-import { TypedEmitter } from 'tiny-typed-emitter';
-import type { TrackEndReason } from 'lavalink-protocol';
-import type { Queue, Song } from '@lavaclient/plugin-queue';
-import { LoopType } from '@lavaclient/plugin-queue';
+import {
+    type EventArgs,
+    type Song,
+    type TrackEndReason,
+    TypedEventEmitter,
+} from './lavalink';
 
-// Re-export LoopType for use in other modules
-export { LoopType };
+export enum LoopType {
+    None = 0,
+    Queue = 1,
+    Song = 2,
+}
 
 export interface QueueLoop {
     type: LoopType;
@@ -29,7 +34,7 @@ export interface AddOptions {
 }
 
 export interface QueueOptions {
-    play: (queue: Queue, song: Song) => Promise<void>;
+    play: (queue: QuaverQueue, song: Song) => Promise<void>;
 }
 
 export interface QueueEvents {
@@ -38,7 +43,7 @@ export interface QueueEvents {
     finish: () => void;
 }
 
-// Event name mapping to avoid conflicts with lavaclient's native events
+// Event name mapping to avoid conflicts with LavalinkPlayer's native events
 const QUEUE_EVENT_MAP: Record<string, string> = {
     'trackStart': 'queueTrackStart',
     'trackEnd': 'queueTrackEnd',
@@ -49,7 +54,7 @@ const QUEUE_EVENT_MAP: Record<string, string> = {
  * Custom queue implementation with manual advancement control.
  * Based on @lavaclient/plugin-queue but adapted for Quaver's needs.
  */
-export class QuaverQueue extends TypedEmitter<QueueEvents> {
+export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
     /** The player this queue belongs to */
     readonly player: QuaverPlayer;
 
@@ -93,6 +98,7 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         // Listen to Player events and re-emit them as Queue events
         // This ensures Node events are fired with the queue as the first argument
         player.on('trackStart', (): void => {
+            delete this.player.memory.recoveringTrack;
             if (this.suppressNextTrackStart) {
                 this.suppressNextTrackStart = false;
                 return;
@@ -130,15 +136,18 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
      */
     override emit<K extends keyof QueueEvents>(
         event: K,
-        ...args: Parameters<QueueEvents[K]>
+        ...args: EventArgs<QueueEvents[K]>
     ): boolean {
         const nodeEvent = QUEUE_EVENT_MAP[event] || event;
-        
+
         // Emit on the Manager with the queue as the first argument
         // This ensures handlers registered on client.music receive the events
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Cross-type event emission requires type assertion
-        this.player.client.music.emit(nodeEvent as any, this, ...args);
-        
+        (
+            this.player.client.music.emit as (
+                ...emitArgs: unknown[]
+            ) => boolean
+        )(nodeEvent, this, ...args);
+
         // Also emit on the queue itself
         return super.emit(event, ...args);
     }

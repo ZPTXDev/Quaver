@@ -9,7 +9,7 @@ import { data } from '#src/lib/data';
 import type { Initialized, QuaverGuild } from '#src/lib/guild';
 import type { ComponentInteractions } from '#src/lib/interactions';
 import type { LocaleKey } from '#src/lib/locales';
-import type { QuaverPlayer } from '#src/lib/music';
+import type { LoadResult, QuaverPlayer, Song } from '#src/lib/music';
 import {
     acceptableSources,
     Check,
@@ -19,7 +19,6 @@ import {
     settings,
     sourceManagers as extSourceManagers,
 } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import {
     type BaseMessageOptions,
     ContainerBuilder,
@@ -29,7 +28,6 @@ import {
     type Snowflake,
     TextDisplayBuilder,
 } from 'discord.js';
-import type { LoadResult } from 'lavalink-protocol';
 import type { LavaLyricsResponse } from '.';
 
 type ColorTypes = 'success' | 'neutral' | 'warning' | 'error';

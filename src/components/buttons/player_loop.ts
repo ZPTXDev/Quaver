@@ -2,9 +2,8 @@ import { buildNowPlayingMessage } from '#src/events/music/trackStart';
 import { ForceType, MessageOptionsBuilderType } from '#src/lib';
 import { ButtonHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
-import { PlayerResponse } from '#src/lib/music';
+import { LoopType, PlayerResponse } from '#src/lib/music';
 import { Check } from '#src/lib/util';
-import { LoopType } from '@lavaclient/plugin-queue';
 
 export default new ButtonHandler()
     .setChecks([Check.ActiveSession, Check.InVoice, Check.InSessionVoice])

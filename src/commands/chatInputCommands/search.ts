@@ -4,6 +4,11 @@ import { type Initialized, QuaverGuild } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { getLocaleString, type LocaleKey } from '#src/lib/locales';
 import { logger } from '#src/lib/logger';
+import {
+    type LavalinkAPI,
+    LavalinkWSClientState,
+    type Song,
+} from '#src/lib/music';
 import { searchState, updateHandler } from '#src/lib/state';
 import type { QuaverChannels, QuaverSong } from '#src/lib/util';
 import {
@@ -15,7 +20,6 @@ import {
     acceptableSources,
     splitMultipleLinks,
 } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import { msToTime, msToTimeString, paginate } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,
@@ -34,8 +38,6 @@ import {
     type StringSelectMenuBuilder,
     TextDisplayBuilder,
 } from 'discord.js';
-import type { LavalinkAPI } from 'lavalink-api-client';
-import { LavalinkWSClientState } from 'lavalink-ws-client';
 
 // credit: https://github.com/lavaclient/djs-v13-example/blob/main/src/commands/Play.ts
 export default new ChatInputCommandHandler()

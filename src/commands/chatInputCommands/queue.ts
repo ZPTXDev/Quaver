@@ -2,8 +2,8 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { ChatInputCommandHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
 import { getLocaleString } from '#src/lib/locales';
+import type { Song } from '#src/lib/music';
 import { Check, cleanURIForMarkdown, settings, acceptableSources } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import { msToTime, msToTimeString, paginate } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,
