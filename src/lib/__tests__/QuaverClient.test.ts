@@ -30,6 +30,12 @@ describe('QuaverClient', () => {
         while (clients.length > 0) {
             const c = clients.pop()!;
             c.music?.disconnect();
+            const affinity = (
+                c.music as unknown as {
+                    regionAffinity?: { keyv?: { disconnect?: () => Promise<void> } };
+                }
+            )?.regionAffinity;
+            await affinity?.keyv?.disconnect?.();
             await c.destroy();
         }
         while (tempDirs.length > 0) {
