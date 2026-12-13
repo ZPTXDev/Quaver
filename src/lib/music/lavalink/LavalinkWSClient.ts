@@ -249,11 +249,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
 
     private async onSocketClose(
         socket: WebSocket,
-        {
-            code,
-            reason,
-            wasClean,
-        }: { code: number; reason: string; wasClean: boolean },
+        closeInfo: { code: number; reason: string; wasClean: boolean },
     ): Promise<void> {
         if (this.socket !== socket) {
             return;
@@ -264,113 +260,99 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return;
         }
 
-        const wasDisconnecting =
-            this.state === LavalinkWSClientState.Disconnecting;
-        const willReconnect =
-            !wasDisconnecting && this.shouldReconnect(this.reconnectTry);
-
-        if (wasDisconnecting) {
-            this.emit('disconnected', {
-                code,
-                reason,
-                wasClean,
-                reconnecting: false,
-            });
+        if (this.state === LavalinkWSClientState.Disconnecting) {
+            this.emit('disconnected', { ...closeInfo, reconnecting: false });
             this.state = LavalinkWSClientState.Idle;
             this.emit('debug', 'disconnected intentionally');
             return;
         }
 
-        if (!willReconnect) {
-            this.state = LavalinkWSClientState.Idle;
-            this.emit('debug', 'unable to reconnect');
-            this.emit('disconnected', {
-                code,
-                reason,
-                wasClean,
-                reconnecting: false,
-            });
+        if (!this.shouldReconnect(this.reconnectTry)) {
+            this.finishReconnect(closeInfo, 'unable to reconnect');
             return;
         }
 
         this.state = LavalinkWSClientState.Reconnecting;
-        this.emit('disconnected', {
-            code,
-            reason,
-            wasClean,
-            reconnecting: true,
-        });
+        this.emit('disconnected', { ...closeInfo, reconnecting: true });
+        await this.runReconnectLoop(closeInfo);
+    }
 
+    private finishReconnect(
+        closeInfo: { code: number; reason: string; wasClean: boolean },
+        debugMessage: string,
+    ): void {
+        this.state = LavalinkWSClientState.Idle;
+        this.emit('debug', debugMessage);
+        this.emit('disconnected', { ...closeInfo, reconnecting: false });
+    }
+
+    private async waitForReconnectDelay(
+        duration: number,
+        signal: AbortSignal,
+    ): Promise<boolean> {
+        try {
+            await delayTimeout(duration, undefined, { signal });
+            return !signal.aborted;
+        } catch {
+            return false;
+        }
+    }
+
+    private async runReconnectLoop(closeInfo: {
+        code: number;
+        reason: string;
+        wasClean: boolean;
+    }): Promise<void> {
         this.abortReconnect();
         const abortController = new AbortController();
         this.reconnectAbort = abortController;
         const { signal } = abortController;
 
-        while (!signal.aborted) {
-            if (!this.shouldReconnect(this.reconnectTry)) {
-                this.state = LavalinkWSClientState.Idle;
-                if (this.reconnectAbort === abortController) {
-                    this.reconnectAbort = undefined;
+        try {
+            while (!signal.aborted) {
+                const done = await this.performReconnectStep(closeInfo, signal);
+                if (done) {
+                    return;
                 }
-                this.emit('debug', 'ran out of reconnect tries');
-                this.emit('disconnected', {
-                    code,
-                    reason,
-                    wasClean,
-                    reconnecting: false,
-                });
-                return;
             }
-
-            this.reconnectTry++;
-            const duration = await this.getReconnectDelay(this.reconnectTry);
-            if (duration === null || signal.aborted) {
-                this.state = LavalinkWSClientState.Idle;
-                if (this.reconnectAbort === abortController) {
-                    this.reconnectAbort = undefined;
-                }
-                if (!signal.aborted) {
-                    this.emit('debug', 'unable to reconnect');
-                    this.emit('disconnected', {
-                        code,
-                        reason,
-                        wasClean,
-                        reconnecting: false,
-                    });
-                }
-                return;
-            }
-
-            this.emit(
-                'debug',
-                `attempting to reconnect in ${duration}ms, try=${this.reconnectTry}`,
-            );
-            try {
-                await delayTimeout(duration, undefined, { signal });
-            } catch {
-                this.state = LavalinkWSClientState.Idle;
-                if (this.reconnectAbort === abortController) {
-                    this.reconnectAbort = undefined;
-                }
-                return;
-            }
-
-            if (signal.aborted) {
-                this.state = LavalinkWSClientState.Idle;
-                if (this.reconnectAbort === abortController) {
-                    this.reconnectAbort = undefined;
-                }
-                return;
-            }
-
-            const ok = await this.reconnect();
-            if (ok || signal.aborted) {
-                if (this.reconnectAbort === abortController) {
-                    this.reconnectAbort = undefined;
-                }
-                return;
+        } finally {
+            if (this.reconnectAbort === abortController) {
+                this.reconnectAbort = undefined;
             }
         }
+    }
+
+    private async performReconnectStep(
+        closeInfo: { code: number; reason: string; wasClean: boolean },
+        signal: AbortSignal,
+    ): Promise<boolean> {
+        if (!this.shouldReconnect(this.reconnectTry)) {
+            this.finishReconnect(closeInfo, 'ran out of reconnect tries');
+            return true;
+        }
+
+        this.reconnectTry++;
+        const duration = await this.getReconnectDelay(this.reconnectTry);
+        if (signal.aborted) {
+            this.state = LavalinkWSClientState.Idle;
+            return true;
+        }
+        if (duration === null) {
+            this.finishReconnect(closeInfo, 'unable to reconnect');
+            return true;
+        }
+
+        this.emit(
+            'debug',
+            `attempting to reconnect in ${duration}ms, try=${this.reconnectTry}`,
+        );
+        const waited = await this.waitForReconnectDelay(duration, signal);
+        if (!waited) {
+            this.state = LavalinkWSClientState.Idle;
+            return true;
+        }
+
+        return this.reconnect();
     }
 
     private decodeRawData(data: WebSocket.Data): string {

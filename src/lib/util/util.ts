@@ -499,7 +499,7 @@ export function formatSessionLog(
         }
     }
 
-    let actionText = '';
+    let actionText: string;
     try {
         actionText = locale(
             localeKey as LocaleKey,

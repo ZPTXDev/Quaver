@@ -76,8 +76,8 @@ export default new ButtonHandler()
                 );
                 return;
             }
-            let msg: LocaleKey,
-                extras = [];
+            let msg: LocaleKey;
+            let extras: string[];
             if (resolvedTracks.length === 1) {
                 msg = 'MUSIC.QUEUE.TRACK_ADDED.SINGLE.DEFAULT';
                 const sourceEmoji = showSourceLabels && resolvedTracks[0].info.sourceName
