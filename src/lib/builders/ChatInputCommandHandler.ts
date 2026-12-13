@@ -1,4 +1,4 @@
-import { MessageOptionsBuilderType } from '#src/lib';
+import { MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { QuaverGuild } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { getLocaleString } from '#src/lib/locales';
@@ -11,7 +11,8 @@ import {
     type SlashCommandOptionsOnlyBuilder,
     type SlashCommandSubcommandsOnlyBuilder,
 } from 'discord.js';
-import { BaseHandler, type ChatInputCommandPermissions } from '.';
+import { BaseHandler } from './BaseHandler';
+import type { ChatInputCommandPermissions } from './types';
 
 type GenericChatInputCommandExecuteFunction = (
     this: ChatInputCommandInteraction,

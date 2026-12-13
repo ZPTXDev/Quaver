@@ -1,9 +1,9 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
 import {
     type MessageOptionsBuilderInputs,
     type MessageOptionsBuilderOptions,
     MessageOptionsBuilderType,
-    type QuaverClient,
-} from '#src/lib';
+} from '#src/lib/ReplyHandler';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
 import { updateHandler } from '#src/lib/state';
@@ -20,7 +20,7 @@ import {
     type Snowflake,
 } from 'discord.js';
 import { type LavalinkNode, LavalinkPlayer, type PlayerEffect } from './lavalink';
-import { PlayerResponse } from '.';
+import { PlayerResponse } from './types';
 
 export interface QuaverPlayerJSON {
     version: 1;

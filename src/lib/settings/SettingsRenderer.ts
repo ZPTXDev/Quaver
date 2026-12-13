@@ -22,7 +22,7 @@ import {
     TextDisplayBuilder,
     UserSelectMenuBuilder,
 } from 'discord.js';
-import { SettingsCategory } from '.';
+import { SettingsCategory } from './types';
 
 export class SettingsRenderer {
     public static renderMainMenu(
