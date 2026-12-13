@@ -3,8 +3,8 @@ import { StringSelectMenuHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
 import { searchState } from '#src/lib/state';
+import type { Song } from '#src/lib/music';
 import { buildMessageOptions, Check } from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
 import {
     ActionRowBuilder,
     type APIActionRowComponent,

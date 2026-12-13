@@ -1,30 +1,139 @@
 import { MessageOptionsBuilderType } from '#src/lib';
 import { QuaverGuild } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
-import type { QuaverPlayer } from '#src/lib/music';
-import { getTrackMarkdownLocaleString } from '#src/lib/util';
+import {
+    MAX_TRACK_RECOVERY_ATTEMPTS,
+    type QuaverPlayer,
+} from '#src/lib/music';
+import { getTrackMarkdownLocaleString, type QuaverSong } from '#src/lib/util';
+
+function matchesTrack(
+    track: QuaverSong | null | undefined,
+    target: { id?: string; encoded: string },
+): boolean {
+    if (!track || track.encoded !== target.encoded) {
+        return false;
+    }
+    return (
+        target.id === undefined ||
+        track.id === undefined ||
+        track.id === target.id
+    );
+}
+
+function getPriorRecoveryAttempts(
+    player: QuaverPlayer,
+    attempt: number,
+    track: QuaverSong,
+): number {
+    const record = player.memory.recoveryAttempts;
+    if (!record || record.attempt !== attempt || !matchesTrack(track, record)) {
+        return 0;
+    }
+    return record.count;
+}
+
+async function handleRecoveryFailure(
+    player: QuaverPlayer,
+    currentTrack: QuaverSong,
+    attempt: number,
+): Promise<void> {
+    const isOwned = (): boolean =>
+        player.queue.playbackAttempt === attempt &&
+        matchesTrack(player.queue.current, currentTrack);
+    if (!isOwned()) {
+        return;
+    }
+
+    const guildId = player.guild.id;
+    let wrappedGuild: Awaited<ReturnType<typeof QuaverGuild.wrap>> | null = null;
+    try {
+        wrappedGuild = await QuaverGuild.wrap(player.guild);
+        let showArtist = true;
+        try {
+            showArtist =
+                (await wrappedGuild.settings.get<boolean>('showartist')) ?? true;
+        } catch (settingsError) {
+            logger.warn(
+                `[G ${guildId}] Failed to read showartist setting during exception fallback:`,
+                settingsError,
+            );
+        }
+        if (!isOwned()) {
+            return;
+        }
+        await player.sendMessage(
+            wrappedGuild.locale(
+                'MUSIC.PLAYER.TRACK_SKIPPED_ERROR',
+                getTrackMarkdownLocaleString(currentTrack, showArtist),
+            ),
+            { type: MessageOptionsBuilderType.Warning },
+        );
+    } catch (error) {
+        logger.warn(
+            `[G ${guildId}] Failed to send track skipped warning:`,
+            error,
+        );
+    }
+
+    if (!isOwned()) {
+        return;
+    }
+
+    player.memory.failureCount = (player.memory.failureCount || 0) + 1;
+
+    if (player.memory.failureCount >= 3) {
+        await player.clearQueue();
+        if (wrappedGuild) {
+            try {
+                await player.sendMessage(
+                    wrappedGuild.locale('MUSIC.PLAYER.QUEUE_CLEARED_ERROR'),
+                    { type: MessageOptionsBuilderType.Warning },
+                );
+            } catch (error) {
+                logger.warn(
+                    `[G ${guildId}] Failed to send queue cleared warning:`,
+                    error,
+                );
+            }
+        }
+        if (!isOwned()) {
+            return;
+        }
+    }
+
+    await player.queue.next(true);
+}
 
 export default {
     name: 'trackException',
     once: false,
     async execute(
         player: QuaverPlayer,
-        data: { exception: { message: string; severity: string; cause: string } },
+        data: {
+            exception: {
+                message: string | null;
+                severity: string;
+                cause: string;
+            };
+        },
     ): Promise<void> {
-        const guild = await QuaverGuild.wrap(player.guild);
-        const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
+        const guildId = player.guild.id;
+        const message = data.exception.message ?? '';
+        const currentTrack = player.queue.current;
+        const attempt = player.queue.playbackAttempt;
+        const currentPosition = player.position || 0;
 
         logger.error(
-            `[G ${guild.id}] Track exception: ${data.exception.severity} - ${data.exception.message} (${data.exception.cause})`,
+            `[G ${guildId}] Track exception: ${data.exception.severity} - ${message} (${data.exception.cause})`,
         );
 
-        if (!player.queue.current) {
-            logger.warn(`[G ${guild.id}] No current track during exception, skipping`);
+        if (!currentTrack) {
+            logger.warn(
+                `[G ${guildId}] No current track during exception, skipping`,
+            );
             return;
         }
-
-        const currentTrack = player.queue.current;
-        const currentPosition = player.position || 0;
 
         // Check if this is a false positive from resuming after a long pause
         // If the player was paused for a long time, exceptions on resume are often spurious
@@ -33,101 +142,100 @@ export default {
             : Infinity;
         const lastPauseDuration = player.memory.lastPauseDuration || 0;
 
-        // If this exception occurred within 30 seconds of resuming from a long pause (>1 minute)
-        // and it's a network/EOF error, this is likely the Lavalink bug where the stream died
-        if (
+        const isPostPauseException =
             timeSinceResume < 30000 &&
             lastPauseDuration > 60000 &&
             (data.exception.cause === 'java.net.SocketTimeoutException' ||
                 data.exception.cause === 'java.io.IOException' ||
                 data.exception.cause === 'java.io.EOFException' ||
-                data.exception.message.includes('timeout') ||
-                data.exception.message.includes('timed out') ||
-                data.exception.message.includes('EOF'))
-        ) {
-            logger.warn(
-                `[G ${guild.id}] Track exception after long pause (${Math.round(lastPauseDuration / 1000)}s pause, ${Math.round(timeSinceResume / 1000)}s since resume), attempting recovery`,
-            );
-
-            // Try to recover by replaying from current position
-            try {
-                await player.stop();
-                await player.play(currentTrack);
-                if (currentPosition > 0) {
-                    await player.seek(currentPosition);
-                }
-                logger.info(
-                    `[G ${guild.id}] Successfully recovered from post-pause exception`,
-                );
-                return;
-            } catch (error) {
-                logger.error(
-                    `[G ${guild.id}] Failed to recover from post-pause exception:`,
-                    error,
-                );
-                // Fall through to normal error handling
-            }
-        }
+                message.includes('timeout') ||
+                message.includes('timed out') ||
+                message.includes('EOF'));
 
         // Check if this is a recoverable error (e.g., timeout, network issue)
         const isRecoverable =
             data.exception.cause === 'java.net.SocketTimeoutException' ||
             data.exception.cause === 'java.io.IOException' ||
-            data.exception.message.includes('timeout') ||
-            data.exception.message.includes('timed out') ||
-            (data.exception.severity === 'COMMON' && currentPosition > 10000);
+            message.includes('timeout') ||
+            message.includes('timed out') ||
+            (data.exception.severity.toLowerCase() === 'common' &&
+                currentPosition > 10000);
 
-        if (isRecoverable) {
-            // Try to recover by re-playing the track from the current position
-            try {
-                logger.info(
-                    `[G ${guild.id}] Attempting to recover from exception at position ${currentPosition}ms`,
-                );
-
-                // Stop the failed track
-                await player.stop();
-
-                // Re-play the track from the last known position
-                await player.play(currentTrack);
-
-                // Seek to the position where it failed (with a small buffer back)
-                if (currentPosition > 5000) {
-                    await player.seek(currentPosition - 5000);
-                } else if (currentPosition > 0) {
-                    await player.seek(currentPosition);
-                }
-
-                logger.info(`[G ${guild.id}] Successfully recovered from exception`);
-                return;
-            } catch (error) {
-                logger.error(
-                    `[G ${guild.id}] Failed to recover from exception:`,
-                    error,
-                );
-            }
+        if (!isPostPauseException && !isRecoverable) {
+            // Non-recoverable exception; TrackEndEvent (loadFailed) handles warning & queue advancement
+            return;
         }
 
-        // Non-recoverable error or recovery failed - skip to next track
-        await player.sendMessage(
-            guild.locale(
-                'MUSIC.PLAYER.TRACK_SKIPPED_ERROR',
-                getTrackMarkdownLocaleString(currentTrack, showArtist),
-            ),
-            { type: MessageOptionsBuilderType.Warning },
+        const priorAttempts = getPriorRecoveryAttempts(
+            player,
+            attempt,
+            currentTrack,
         );
+        if (priorAttempts >= MAX_TRACK_RECOVERY_ATTEMPTS) {
+            logger.warn(
+                `[G ${guildId}] Track recovery limit reached (${priorAttempts}/${MAX_TRACK_RECOVERY_ATTEMPTS}), delegating to load failure handling`,
+            );
+            return;
+        }
 
-        player.memory.failureCount = (player.memory.failureCount || 0) + 1;
+        // Mark recovery synchronously before any await so an in-flight loadFailed event is suppressed
+        const recoveryToken = Symbol('trackExceptionRecovery');
+        player.memory.recoveryAttempts = {
+            attempt,
+            id: currentTrack.id,
+            encoded: currentTrack.encoded,
+            count: priorAttempts + 1,
+        };
+        player.memory.recoveringTrack = {
+            token: recoveryToken,
+            attempt,
+            id: currentTrack.id,
+            encoded: currentTrack.encoded,
+        };
+        player.queue.suppressNextTrackStart = true;
 
-        if (player.memory.failureCount >= 3) {
-            await player.clearQueue();
-            await player.sendMessage(
-                guild.locale('MUSIC.PLAYER.QUEUE_CLEARED_ERROR'),
-                { type: MessageOptionsBuilderType.Warning },
+        const recoverPosition = isPostPauseException
+            ? currentPosition
+            : currentPosition > 5000
+              ? currentPosition - 5000
+              : currentPosition;
+
+        try {
+            logger.info(
+                isPostPauseException
+                    ? `[G ${guildId}] Track exception after long pause (${Math.round(lastPauseDuration / 1000)}s pause, ${Math.round(timeSinceResume / 1000)}s since resume), attempting recovery`
+                    : `[G ${guildId}] Attempting to recover from exception at position ${currentPosition}ms`,
+            );
+
+            await player.play(
+                currentTrack,
+                recoverPosition > 0 ? { position: recoverPosition } : {},
+            );
+
+            logger.info(
+                isPostPauseException
+                    ? `[G ${guildId}] Successfully recovered from post-pause exception`
+                    : `[G ${guildId}] Successfully recovered from exception`,
+            );
+            return;
+        } catch (error) {
+            const isOwned =
+                player.queue.playbackAttempt === attempt &&
+                matchesTrack(player.queue.current, currentTrack);
+            if (player.memory.recoveringTrack?.token === recoveryToken) {
+                delete player.memory.recoveringTrack;
+            }
+            if (isOwned && !player.memory.recoveringTrack) {
+                player.queue.suppressNextTrackStart = false;
+            }
+            logger.error(
+                isPostPauseException
+                    ? `[G ${guildId}] Failed to recover from post-pause exception:`
+                    : `[G ${guildId}] Failed to recover from exception:`,
+                error,
             );
         }
 
-        // Skip to next track
-        await player.queue.skip();
-        await player.queue.start(true);
+        await handleRecoveryFailure(player, currentTrack, attempt);
     },
 };

@@ -2,7 +2,12 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { data } from '#src/lib/data';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
-import { LoopType, type QuaverQueue } from '#src/lib/music';
+import {
+    LoopType,
+    MAX_TRACK_RECOVERY_ATTEMPTS,
+    mayStartNext,
+    type QuaverQueue,
+} from '#src/lib/music';
 import {
     getPremiumURL,
     getTrackMarkdownLocaleString,
@@ -10,7 +15,6 @@ import {
     settings,
 } from '#src/lib/util';
 import type { Collection, GuildMember, Snowflake } from 'discord.js';
-import { mayStartNext } from 'lavalink-protocol';
 
 export default {
     name: 'queueTrackEnd',
@@ -20,6 +24,30 @@ export default {
         track: QuaverSong,
         reason: 'cleanup' | 'finished' | 'loadFailed' | 'replaced' | 'stopped',
     ): Promise<void> {
+        // Consume recovery ownership before the first await so a replayed trackStart cannot clear it first
+        const recovery = queue.player.memory.recoveringTrack;
+        const attempts = queue.player.memory.recoveryAttempts;
+        const matchesRecoveryTrack =
+            Boolean(recovery) &&
+            recovery.attempt === queue.playbackAttempt &&
+            recovery.encoded === track.encoded &&
+            (recovery.id === undefined ||
+                track.id === undefined ||
+                recovery.id === track.id);
+        const withinBudget =
+            !attempts ||
+            attempts.attempt !== queue.playbackAttempt ||
+            attempts.count <= MAX_TRACK_RECOVERY_ATTEMPTS;
+        if (
+            (reason === 'loadFailed' || reason === 'replaced') &&
+            matchesRecoveryTrack
+        ) {
+            delete queue.player.memory.recoveringTrack;
+            if (reason === 'replaced' || withinBudget) {
+                return;
+            }
+        }
+
         const guild = await QuaverGuild.wrap(queue.player.guild);
         const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         delete queue.player.memory.skip;
@@ -177,7 +205,12 @@ export default {
             if (mayStartNext[reason]) {
                 await queue.next();
                 guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());
-            } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+            } else if (
+                reason !== 'stopped' &&
+                reason !== 'replaced' &&
+                queue.isEmpty &&
+                queue.current
+            ) {
                 // Even if we don't advance, check if queue is empty and emit finish event
                 // Only do this if there's a current track (to avoid double-emitting)
                 // Don't emit finish for 'stopped' reason as that's used during skip operations
@@ -481,11 +514,16 @@ export default {
             if (!hasNext) {
                 logger.info(`[G ${guild.id}] Queue finished`);
             }
-        } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+        } else if (
+            reason !== 'stopped' &&
+            reason !== 'replaced' &&
+            queue.isEmpty &&
+            queue.current
+        ) {
             // Even if we don't advance, check if queue is empty and emit finish event
             // Only do this if there's a current track (to avoid double-emitting)
-            // Don't emit finish for 'stopped' reason as that's used during skip operations
-            // where the queue is manually advanced afterward (race condition prevention)
+            // Don't emit finish for 'stopped' or 'replaced' reasons as playback is
+            // either manually advanced afterward or already replaced by another track
             queue.current = null;
             queue.emit('finish');
             guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());

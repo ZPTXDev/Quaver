@@ -1,9 +1,14 @@
 import { logger } from '#src/lib/logger';
 import type { QuaverNode } from './QuaverNode';
 import type { QuaverPlayer, QuaverPlayerJSON } from './QuaverPlayer';
-import type { FetchOptions, PlayerManager } from 'lavaclient';
-import type { VoiceServerUpdate, VoiceStateUpdate } from 'lavaclient/dist/playerVoice';
-import type { Identifiable } from 'lavaclient/dist/tools';
+import {
+    BulkDestroyError,
+    type FetchOptions,
+    type Identifiable,
+    type PlayerManager,
+    type VoiceServerUpdate,
+    type VoiceStateUpdate,
+} from './lavalink';
 import type { QuaverCluster } from './QuaverCluster';
 import type { Guild, VoiceBasedChannel } from 'discord.js';
 
@@ -249,26 +254,7 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
     destroy(): Promise<number>;
     async destroy(guild?: Identifiable, force?: boolean): Promise<boolean | number> {
         if (!guild) {
-            // Destroy all players
-            let count = 0;
-            for (const node of this.cluster.nodes.values()) {
-                if (!this.cluster.isNodeReady(node)) {
-                    count += node.players.cache.size;
-                    node.players.cache.clear();
-                    continue;
-                }
-                try {
-                    count += await node.players.destroy();
-                } catch (error) {
-                    logger.warn({
-                        message: `Failed to destroy players on node ${node.options.info.host}:${node.options.info.port}: ${error instanceof Error ? error.message : String(error)}`,
-                        label: 'Lavalink',
-                    });
-                    node.players.cache.clear();
-                }
-            }
-            this.guildNodeMap.clear();
-            return count;
+            return this.destroyAllPlayers();
         }
 
         const guildId = typeof guild === 'string' ? guild : guild.id;
@@ -293,6 +279,36 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
             this.guildNodeMap.delete(guildId);
             return hadCachedPlayer;
         }
+    }
+
+    private async destroyAllPlayers(): Promise<number> {
+        let count = 0;
+        for (const node of this.cluster.nodes.values()) {
+            if (!this.cluster.isNodeReady(node)) {
+                node.players.cache.clear();
+                continue;
+            }
+            try {
+                count += await node.players.destroy();
+            } catch (error) {
+                if (error instanceof BulkDestroyError) {
+                    count += error.destroyedCount;
+                }
+                logger.warn({
+                    message: `Failed to destroy players on node ${node.options.info.host}:${node.options.info.port}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'Lavalink',
+                });
+            }
+        }
+        for (const [guildId, nodeId] of Array.from(
+            this.guildNodeMap.entries(),
+        )) {
+            const node = this.cluster.nodes.get(nodeId);
+            if (!node || !node.players.has(guildId)) {
+                this.guildNodeMap.delete(guildId);
+            }
+        }
+        return count;
     }
 
     /**
