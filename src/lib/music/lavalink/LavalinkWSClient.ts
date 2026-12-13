@@ -63,18 +63,21 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             this.state === LavalinkWSClientState.Idle ||
             this.state === LavalinkWSClientState.Reconnecting;
 
-        if (!canConnect) {
-            if (!force) {
-                return;
-            }
+        if (!canConnect && !force) {
+            return;
+        }
+
+        const resolvedUserId = userId ?? this.userId;
+        if (!resolvedUserId) {
+            throw new Error('No user id was provided.');
+        }
+
+        if (!canConnect || force) {
             this.disconnect();
             this.detachCurrentSocket();
         }
 
-        this.userId = userId ?? this.userId;
-        if (!this.userId) {
-            throw new Error('No user id was provided.');
-        }
+        this.userId = resolvedUserId;
 
         const headers: Record<string, string> = {
             'User-Id': this.userId,
@@ -312,9 +315,9 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         }
 
         if (this.state === LavalinkWSClientState.Disconnecting) {
-            this.emit('disconnected', { ...closeInfo, reconnecting: false });
             this.state = LavalinkWSClientState.Idle;
             this.emit('debug', 'disconnected intentionally');
+            this.emit('disconnected', { ...closeInfo, reconnecting: false });
             return;
         }
 
@@ -337,11 +340,24 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         this.state = LavalinkWSClientState.Reconnecting;
         try {
             this.emit('disconnected', { ...closeInfo, reconnecting: true });
-        } catch (error) {
-            if (this.reconnectAbort === abortController) {
-                this.reconnectAbort = undefined;
+        } catch (cause) {
+            try {
+                this.emit(
+                    'error',
+                    cause instanceof Error
+                        ? cause
+                        : new Error('Disconnected listener failed', { cause }),
+                );
+            } catch (emitError) {
+                if (
+                    !abortController.signal.aborted &&
+                    this.reconnectAbort === abortController
+                ) {
+                    this.reconnectAbort = undefined;
+                    this.state = LavalinkWSClientState.Idle;
+                }
+                throw emitError;
             }
-            throw error;
         }
         if (
             abortController.signal.aborted ||
@@ -396,6 +412,15 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
                     return;
                 }
             }
+        } catch (error) {
+            if (
+                !signal.aborted &&
+                this.reconnectAbort === abortController &&
+                this.state === LavalinkWSClientState.Reconnecting
+            ) {
+                this.state = LavalinkWSClientState.Idle;
+            }
+            throw error;
         } finally {
             if (this.reconnectAbort === abortController) {
                 this.reconnectAbort = undefined;

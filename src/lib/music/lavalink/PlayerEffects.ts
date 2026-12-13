@@ -46,28 +46,45 @@ export class PlayerEffects {
         });
     }
 
+    set(effect: PlayerEffect, enabled: boolean): Promise<boolean> {
+        return this.enqueue(async (): Promise<boolean> => {
+            if (this.effects.has(effect.id) === enabled) {
+                return false;
+            }
+            await this.applyEffectChange(effect, enabled);
+            return true;
+        });
+    }
+
     toggle(effect: PlayerEffect): Promise<boolean> {
         return this.enqueue(async (): Promise<boolean> => {
             const enable = !this.effects.has(effect.id);
-            const nextEffects = new Map(this.effects);
-            if (enable) {
-                const filterKeys = this.getFilterTypes(effect);
-                for (const existing of this.all) {
-                    const conflicts = this.getFilterTypes(existing).some(
-                        (key): boolean => filterKeys.includes(key),
-                    );
-                    if (conflicts) {
-                        nextEffects.delete(existing.id);
-                    }
-                }
-                nextEffects.set(effect.id, effect.filters);
-            } else {
-                nextEffects.delete(effect.id);
-            }
-            await this.applyMap(nextEffects);
-            this.effects = nextEffects;
+            await this.applyEffectChange(effect, enable);
             return enable;
         });
+    }
+
+    private async applyEffectChange(
+        effect: PlayerEffect,
+        enable: boolean,
+    ): Promise<void> {
+        const nextEffects = new Map(this.effects);
+        if (enable) {
+            const filterKeys = this.getFilterTypes(effect);
+            for (const existing of this.all) {
+                const conflicts = this.getFilterTypes(existing).some(
+                    (key): boolean => filterKeys.includes(key),
+                );
+                if (conflicts) {
+                    nextEffects.delete(existing.id);
+                }
+            }
+            nextEffects.set(effect.id, effect.filters);
+        } else {
+            nextEffects.delete(effect.id);
+        }
+        await this.applyMap(nextEffects);
+        this.effects = nextEffects;
     }
 
     apply(): Promise<void> {

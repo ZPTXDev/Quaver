@@ -57,10 +57,11 @@ export class LavalinkAPIError extends LavalinkHTTPError {
     readonly data: LavalinkErrorResponse;
 
     constructor(data: LavalinkErrorResponse, httpStatus?: number) {
-        super(`${data.path} returned ${data.status}: ${data.message}`, {
+        const status = httpStatus ?? data.status;
+        super(`${data.path ?? ''} returned ${status}: ${data.message}`, {
             cause: data.trace,
             reason: 'LAVALINK',
-            status: httpStatus ?? data.status,
+            status,
         });
         this.data = data;
     }
@@ -85,7 +86,9 @@ export function isNotFoundError(value: unknown): boolean {
 function isLavalinkErrorResponse(
     value: unknown,
 ): value is LavalinkErrorResponse {
-    if (typeof value !== 'object' || value === null) return false;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return false;
+    }
     const record = value as Record<string, unknown>;
     return typeof record.status === 'number' && typeof record.message === 'string';
 }

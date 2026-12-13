@@ -1,4 +1,5 @@
 import type { LavalinkPlayer } from './LavalinkPlayer';
+import type { PlayerAPI } from './LavalinkRest';
 import { TypedEventEmitter } from './TypedEventEmitter';
 import {
     getId,
@@ -27,7 +28,9 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
     server: VoiceState | null = null;
     voiceUpdate: StoredVoiceUpdate = {};
     private submittedVoiceKey: string | null = null;
+    private submittedApi: PlayerAPI | null = null;
     private submissionSeq = 0;
+    private voiceQueue: Promise<unknown> = Promise.resolve();
 
     constructor(player: LavalinkPlayer) {
         super();
@@ -40,6 +43,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
     ): this {
         this.voiceUpdate = {};
         this.submittedVoiceKey = null;
+        this.submittedApi = null;
         this.submissionSeq++;
         const channelId = channel ? getId(channel) : null;
         this.player.node.emit('debug', {
@@ -82,7 +86,10 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
 
             const voiceKey = this.buildVoiceKey();
             if (voiceKey) {
-                if (this.submittedVoiceKey === voiceKey) {
+                if (
+                    this.submittedVoiceKey === voiceKey &&
+                    this.submittedApi === this.player.api
+                ) {
                     return false;
                 }
             } else if (previousSessionId === update.session_id) {
@@ -98,27 +105,53 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
             this.voiceUpdate.sessionId
         ) {
             const seq = ++this.submissionSeq;
+            const api = this.player.api;
+            const voicePayload: VoiceState = {
+                token: this.voiceUpdate.event.token,
+                endpoint: this.voiceUpdate.event.endpoint,
+                sessionId: this.voiceUpdate.sessionId,
+                channelId: this.channelId,
+            };
+            return this.enqueueVoiceSubmission(
+                api,
+                seq,
+                voiceKey,
+                voicePayload,
+            );
+        }
+
+        return true;
+    }
+
+    private enqueueVoiceSubmission(
+        api: PlayerAPI,
+        seq: number,
+        voiceKey: string,
+        voicePayload: VoiceState,
+    ): Promise<boolean> {
+        const task = async (): Promise<boolean> => {
+            if (this.submissionSeq !== seq || this.player.api !== api) {
+                return true;
+            }
             this.player.node.emit('debug', {
                 system: 'player',
                 subsystem: 'voice',
                 message: 'submitting voice update to node.',
                 player: this.player,
             });
-            const data = await this.player.api.update({
-                voice: {
-                    token: this.voiceUpdate.event.token,
-                    endpoint: this.voiceUpdate.event.endpoint,
-                    sessionId: this.voiceUpdate.sessionId,
-                    channelId: this.channelId,
-                },
-            });
-            if (this.submissionSeq === seq) {
+            const data = await api.update({ voice: voicePayload });
+            if (this.submissionSeq === seq && this.player.api === api) {
                 this.submittedVoiceKey = voiceKey;
+                this.submittedApi = api;
                 this.player.patch(data);
             }
-        }
-
-        return true;
+            return true;
+        };
+        const next = this.voiceQueue.then(task, task);
+        this.voiceQueue = next.catch((): void => {
+            void 0;
+        });
+        return next;
     }
 
     private applyVoiceChannelUpdate(channel: string | null): void {
@@ -128,6 +161,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
                 this.channelId = null;
                 this.voiceUpdate = {};
                 this.submittedVoiceKey = null;
+                this.submittedApi = null;
                 this.submissionSeq++;
             }
             return;

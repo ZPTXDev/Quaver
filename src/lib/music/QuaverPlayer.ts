@@ -88,6 +88,8 @@ export interface QuaverPlayerJSON {
     }[];
 }
 
+export const MAX_TRACK_RECOVERY_ATTEMPTS = 2;
+
 export const QUAVER_EFFECTS: Record<'bassboost' | 'nightcore', PlayerEffect> = {
     bassboost: {
         id: 'bassboost',
@@ -170,8 +172,15 @@ export class QuaverPlayer<
         userStopped?: boolean;
         recoveringTrack?: {
             token: symbol;
+            attempt: number;
             id?: string;
             encoded: string;
+        };
+        recoveryAttempts?: {
+            attempt: number;
+            id?: string;
+            encoded: string;
+            count: number;
         };
         // Advertisement state
         adPlaytimeMs: number;
@@ -491,10 +500,8 @@ export class QuaverPlayer<
             actor,
             enabled ? 'ENABLED' : 'DISABLED',
         );
-        if (enabled !== this.effects.has('bassboost')) {
-            await this.effects.toggle(QUAVER_EFFECTS.bassboost);
-        }
-        this.memory.bassboost = enabled;
+        await this.effects.set(QUAVER_EFFECTS.bassboost, enabled);
+        this.memory.bassboost = this.effects.has('bassboost');
         if (!suppressWebUpdate) {
             guild.sendWebUpdate('filterUpdate', {
                 bassboost: this.memory.bassboost,
@@ -702,10 +709,8 @@ export class QuaverPlayer<
             actor,
             enabled ? 'ENABLED' : 'DISABLED',
         );
-        if (enabled !== this.effects.has('nightcore')) {
-            await this.effects.toggle(QUAVER_EFFECTS.nightcore);
-        }
-        this.memory.nightcore = enabled;
+        await this.effects.set(QUAVER_EFFECTS.nightcore, enabled);
+        this.memory.nightcore = this.effects.has('nightcore');
         if (!suppressWebUpdate) {
             guild.sendWebUpdate('filterUpdate', {
                 bassboost: this.memory.bassboost,

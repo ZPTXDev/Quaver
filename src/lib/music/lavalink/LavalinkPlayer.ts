@@ -38,6 +38,7 @@ export class LavalinkPlayer<
     pausedTimestamp: number | null = null;
     lastUpdate?: number;
     private filterQueue: Promise<unknown> = Promise.resolve();
+    private trackUpdateSeq = 0;
 
     constructor(node: TNode, id: string) {
         const session = node.ws.session;
@@ -175,8 +176,9 @@ export class LavalinkPlayer<
     }
 
     async fetch(): Promise<boolean> {
-        const fetched = await this.api.fetchOrNull();
-        if (fetched) {
+        const api = this.api;
+        const fetched = await api.fetchOrNull();
+        if (fetched && this.api === api) {
             this.patch(fetched);
         }
         return Boolean(fetched);
@@ -186,9 +188,17 @@ export class LavalinkPlayer<
         body: RESTPatchAPIPlayerJSONBody,
         noReplace = false,
     ): Promise<this> {
-        const updated = await this.api.update(body, noReplace);
-        this.patch(updated);
-        this.emit('updated');
+        const api = this.api;
+        const isTrackMutation = body.track !== undefined;
+        const trackSeq = isTrackMutation ? ++this.trackUpdateSeq : undefined;
+        const updated = await api.update(body, noReplace);
+        if (
+            this.api === api &&
+            (!isTrackMutation || this.trackUpdateSeq === trackSeq)
+        ) {
+            this.patch(updated);
+            this.emit('updated');
+        }
         return this;
     }
 

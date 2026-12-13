@@ -2,7 +2,12 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { data } from '#src/lib/data';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
-import { LoopType, mayStartNext, type QuaverQueue } from '#src/lib/music';
+import {
+    LoopType,
+    MAX_TRACK_RECOVERY_ATTEMPTS,
+    mayStartNext,
+    type QuaverQueue,
+} from '#src/lib/music';
 import {
     getPremiumURL,
     getTrackMarkdownLocaleString,
@@ -21,18 +26,26 @@ export default {
     ): Promise<void> {
         // Consume recovery ownership before the first await so a replayed trackStart cannot clear it first
         const recovery = queue.player.memory.recoveringTrack;
+        const attempts = queue.player.memory.recoveryAttempts;
         const matchesRecoveryTrack =
             Boolean(recovery) &&
+            recovery.attempt === queue.playbackAttempt &&
             recovery.encoded === track.encoded &&
             (recovery.id === undefined ||
                 track.id === undefined ||
                 recovery.id === track.id);
+        const withinBudget =
+            !attempts ||
+            attempts.attempt !== queue.playbackAttempt ||
+            attempts.count <= MAX_TRACK_RECOVERY_ATTEMPTS;
         if (
             (reason === 'loadFailed' || reason === 'replaced') &&
             matchesRecoveryTrack
         ) {
             delete queue.player.memory.recoveringTrack;
-            return;
+            if (reason === 'replaced' || withinBudget) {
+                return;
+            }
         }
 
         const guild = await QuaverGuild.wrap(queue.player.guild);

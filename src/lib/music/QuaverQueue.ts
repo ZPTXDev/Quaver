@@ -64,8 +64,25 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
     /** Queued tracks */
     tracks: QuaverSong[] = [];
 
+    private _current: QuaverSong | null = null;
+    private _playbackAttempt = 0;
+
     /** Currently playing track */
-    current: QuaverSong | null = null;
+    get current(): QuaverSong | null {
+        return this._current;
+    }
+
+    set current(song: QuaverSong | null) {
+        this._current = song;
+        this._playbackAttempt++;
+        if (this.player?.memory) {
+            delete this.player.memory.recoveryAttempts;
+        }
+    }
+
+    get playbackAttempt(): number {
+        return this._playbackAttempt;
+    }
 
     /** Previously played tracks (for queue looping) */
     previous: QuaverSong[] = [];
@@ -118,6 +135,8 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
                 reason !== 'replaced' &&
                 !(
                     reason === 'loadFailed' &&
+                    this.player.memory.recoveringTrack?.attempt ===
+                        this._playbackAttempt &&
                     this.player.memory.recoveringTrack?.encoded ===
                         track?.encoded
                 )
@@ -222,6 +241,10 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
                         this.loop.current = 0;
                         break;
                     }
+                    this._playbackAttempt++;
+                    if (this.player?.memory) {
+                        delete this.player.memory.recoveryAttempts;
+                    }
                     this.last = this.current;
                     await this.player.play(this.current);
                     return true;
@@ -249,7 +272,15 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
         if (!next) {
             // Stop active playback before committing an empty queue (e.g., failed stuck recovery)
             if (this.player.playing || this.player.track !== null) {
+                const attemptBeforeStop = this._playbackAttempt;
+                const currentBeforeStop = this._current;
                 await this.player.stop();
+                if (
+                    this._playbackAttempt !== attemptBeforeStop ||
+                    this._current !== currentBeforeStop
+                ) {
+                    return Boolean(this._current);
+                }
                 next = this.tracks.shift();
             }
             if (!next) {
@@ -276,6 +307,10 @@ export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
      */
     async skip(): Promise<QuaverSong | null> {
         const skipped = this.current;
+        this._playbackAttempt++;
+        if (this.player?.memory) {
+            delete this.player.memory.recoveryAttempts;
+        }
         await this.player.stop();
         return skipped;
     }
