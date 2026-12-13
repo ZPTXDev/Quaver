@@ -52,7 +52,6 @@ export default {
         // Mark recovery synchronously before any await so an in-flight loadFailed event is suppressed
         if (currentTrack && (isPostPauseException || isRecoverable)) {
             player.memory.recoveringTrack = true;
-            player.queue.suppressNextTrackStart = true;
         }
 
         const guild = await QuaverGuild.wrap(player.guild);
@@ -75,6 +74,14 @@ export default {
             return;
         }
 
+        if (
+            player.queue.current?.id !== currentTrack.id ||
+            player.queue.current?.encoded !== currentTrack.encoded
+        ) {
+            delete player.memory.recoveringTrack;
+            return;
+        }
+
         const recoverPosition = isPostPauseException
             ? currentPosition
             : currentPosition > 5000
@@ -88,6 +95,7 @@ export default {
                     : `[G ${guild.id}] Attempting to recover from exception at position ${currentPosition}ms`,
             );
 
+            player.queue.suppressNextTrackStart = true;
             await player.play(
                 currentTrack,
                 recoverPosition > 0 ? { position: recoverPosition } : {},

@@ -37,6 +37,7 @@ export class LavalinkPlayer<
     paused = false;
     pausedTimestamp: number | null = null;
     lastUpdate?: number;
+    private filterQueue: Promise<unknown> = Promise.resolve();
 
     constructor(node: TNode, id: string) {
         const session = node.ws.session;
@@ -146,19 +147,31 @@ export class LavalinkPlayer<
         plugin = false,
     ): Promise<this> {
         if (typeof arg0 === 'object') {
-            return this.update({ filters: arg0 });
+            return this.enqueueFilterUpdate(
+                (): Promise<this> => this.update({ filters: arg0 }),
+            );
         }
 
-        const updatedFilters: Filters = { ...this.filters };
-        if (plugin) {
-            updatedFilters.pluginFilters = {
-                ...updatedFilters.pluginFilters,
-                [arg0]: value,
-            };
-        } else {
-            (updatedFilters as Record<string, unknown>)[arg0] = value;
-        }
-        return this.update({ filters: updatedFilters });
+        return this.enqueueFilterUpdate((): Promise<this> => {
+            const updatedFilters: Filters = { ...this.filters };
+            if (plugin) {
+                updatedFilters.pluginFilters = {
+                    ...updatedFilters.pluginFilters,
+                    [arg0]: value,
+                };
+            } else {
+                (updatedFilters as Record<string, unknown>)[arg0] = value;
+            }
+            return this.update({ filters: updatedFilters });
+        });
+    }
+
+    private enqueueFilterUpdate(task: () => Promise<this>): Promise<this> {
+        const next = this.filterQueue.then(task, task);
+        this.filterQueue = next.catch((): void => {
+            void 0;
+        });
+        return next;
     }
 
     async fetch(): Promise<boolean> {

@@ -16,6 +16,10 @@ import type {
     RESTPatchAPISessionJSONBody,
     Track,
 } from './types';
+import {
+    isValidLavalinkPlayerData,
+    isValidLavalinkPlayerDataArray,
+} from './validators';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -162,7 +166,9 @@ export class LavalinkHttpClient extends TypedEventEmitter<LavalinkHttpClientEven
         };
     }
 
-    async execute(request: LavalinkRestRequest): Promise<Response> {
+    private async performFetch(
+        request: LavalinkRestRequest,
+    ): Promise<{ prepared: PreparedRequest; response: Response; took: number }> {
         const prepared = this.prepare(request);
         const start = performance.now();
         this.statistics.sent++;
@@ -175,8 +181,11 @@ export class LavalinkHttpClient extends TypedEventEmitter<LavalinkHttpClientEven
             const aborted =
                 prepared.init.signal?.aborted ||
                 (cause instanceof Error &&
-                    (cause.name === 'AbortError' || cause.name === 'TimeoutError'));
-            const reason: LavalinkHTTPErrorReason = aborted ? 'ABORTED' : 'HTTP';
+                    (cause.name === 'AbortError' ||
+                        cause.name === 'TimeoutError'));
+            const reason: LavalinkHTTPErrorReason = aborted
+                ? 'ABORTED'
+                : 'HTTP';
             this.statistics.errored++;
             this.statistics.lastTook = performance.now() - start;
             this.emit('request', {
@@ -198,44 +207,60 @@ export class LavalinkHttpClient extends TypedEventEmitter<LavalinkHttpClientEven
         this.statistics.lastTook = took;
 
         if (response.status >= 300) {
-            let data: unknown = null;
-            try {
-                data = await response.json();
-            } catch {
-                // Non-JSON error bodies fall through to the generic HTTP error below.
-            }
+            await this.throwForErrorResponse(prepared, response, took);
+        }
 
-            if (isLavalinkErrorResponse(data)) {
-                const error = new LavalinkAPIError(data);
-                this.statistics.failed++;
-                this.emit('request', {
-                    type: 'fail',
-                    finished: true,
-                    error: data,
-                    prepared,
-                    response,
-                    took,
-                });
-                throw error;
-            }
+        return { prepared, response, took };
+    }
 
-            const httpError = new LavalinkHTTPError(
-                `HTTP ${response.status} ${response.statusText}`,
-                { reason: 'HTTP', status: response.status },
-            );
-            this.statistics.errored++;
+    private async throwForErrorResponse(
+        prepared: PreparedRequest,
+        response: Response,
+        took: number,
+    ): Promise<never> {
+        let data: unknown = null;
+        try {
+            data = await response.json();
+        } catch {
+            // Non-JSON error bodies fall through to the generic HTTP error below.
+        }
+
+        if (isLavalinkErrorResponse(data)) {
+            const error = new LavalinkAPIError(data);
+            this.statistics.failed++;
             this.emit('request', {
-                type: 'error',
+                type: 'fail',
                 finished: true,
-                reason: 'HTTP',
-                cause: httpError,
+                error: data,
                 prepared,
                 response,
                 took,
             });
-            throw httpError;
+            throw error;
         }
 
+        const httpError = new LavalinkHTTPError(
+            `HTTP ${response.status} ${response.statusText}`,
+            { reason: 'HTTP', status: response.status },
+        );
+        this.statistics.errored++;
+        this.emit('request', {
+            type: 'error',
+            finished: true,
+            reason: 'HTTP',
+            cause: httpError,
+            prepared,
+            response,
+            took,
+        });
+        throw httpError;
+    }
+
+    private recordSuccess(
+        prepared: PreparedRequest,
+        response: Response,
+        took: number,
+    ): void {
         this.statistics.successful++;
         this.emit('request', {
             type: 'success',
@@ -244,12 +269,61 @@ export class LavalinkHttpClient extends TypedEventEmitter<LavalinkHttpClientEven
             response,
             took,
         });
+    }
+
+    async execute(request: LavalinkRestRequest): Promise<Response> {
+        const { prepared, response, took } = await this.performFetch(request);
+        this.recordSuccess(prepared, response, took);
         return response;
     }
 
-    async requestJson<T>(request: LavalinkRestRequest): Promise<T> {
-        const response = await this.execute(request);
-        return (await response.json()) as T;
+    async requestJson<T>(
+        request: LavalinkRestRequest,
+        validate?: (value: unknown) => value is T,
+    ): Promise<T> {
+        const { prepared, response, took } = await this.performFetch(request);
+
+        let parsed: unknown;
+        try {
+            parsed = await response.json();
+        } catch (cause) {
+            const decodeError = new LavalinkHTTPError(
+                'Unable to decode JSON response.',
+                { reason: 'DECODE', status: response.status, cause },
+            );
+            this.statistics.errored++;
+            this.emit('request', {
+                type: 'error',
+                finished: true,
+                reason: 'DECODE',
+                cause,
+                prepared,
+                response,
+                took,
+            });
+            throw decodeError;
+        }
+
+        if (validate && !validate(parsed)) {
+            const validationError = new LavalinkHTTPError(
+                `Invalid response payload from ${request.path}.`,
+                { reason: 'VALIDATION', status: response.status },
+            );
+            this.statistics.errored++;
+            this.emit('request', {
+                type: 'error',
+                finished: true,
+                reason: 'VALIDATION',
+                cause: validationError,
+                prepared,
+                response,
+                took,
+            });
+            throw validationError;
+        }
+
+        this.recordSuccess(prepared, response, took);
+        return parsed as T;
     }
 }
 
@@ -271,10 +345,13 @@ export class PlayerAPI {
     }
 
     fetch(): Promise<LavalinkPlayerData> {
-        return this.client.requestJson<LavalinkPlayerData>({
-            path: this.playerPath,
-            method: 'GET',
-        });
+        return this.client.requestJson<LavalinkPlayerData>(
+            {
+                path: this.playerPath,
+                method: 'GET',
+            },
+            isValidLavalinkPlayerData,
+        );
     }
 
     async fetchOrNull(): Promise<LavalinkPlayerData | null> {
@@ -292,12 +369,15 @@ export class PlayerAPI {
         body: RESTPatchAPIPlayerJSONBody,
         noReplace = false,
     ): Promise<LavalinkPlayerData> {
-        return this.client.requestJson<LavalinkPlayerData>({
-            path: this.playerPath,
-            method: 'PATCH',
-            query: { noReplace },
-            body,
-        });
+        return this.client.requestJson<LavalinkPlayerData>(
+            {
+                path: this.playerPath,
+                method: 'PATCH',
+                query: { noReplace },
+                body,
+            },
+            isValidLavalinkPlayerData,
+        );
     }
 
     async delete(): Promise<void> {
@@ -350,10 +430,13 @@ export class SessionAPI {
     }
 
     players(): Promise<LavalinkPlayerData[]> {
-        return this.client.requestJson<LavalinkPlayerData[]>({
-            path: `${this.sessionPath}/players`,
-            method: 'GET',
-        });
+        return this.client.requestJson<LavalinkPlayerData[]>(
+            {
+                path: `${this.sessionPath}/players`,
+                method: 'GET',
+            },
+            isValidLavalinkPlayerDataArray,
+        );
     }
 }
 

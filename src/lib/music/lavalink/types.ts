@@ -386,6 +386,7 @@ export type LavalinkHTTPErrorReason =
     | 'DECODE'
     | 'HTTP'
     | 'LAVALINK'
+    | 'VALIDATION'
     | 'UNKNOWN';
 
 export type LavalinkRequestEvent =

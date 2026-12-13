@@ -72,7 +72,11 @@ export class TypedEventEmitter<TEvents extends object> {
     }
 
     removeAllListeners<K extends keyof TEvents & string>(event?: K): this {
-        this.emitter.removeAllListeners(event);
+        if (event === undefined) {
+            this.emitter.removeAllListeners();
+        } else {
+            this.emitter.removeAllListeners(event);
+        }
         return this;
     }
 

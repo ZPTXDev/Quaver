@@ -3,17 +3,16 @@ import WebSocket from 'ws';
 import { getLavalinkURI, type LavalinkAPI, type SessionAPI } from './LavalinkRest';
 import { TypedEventEmitter } from './TypedEventEmitter';
 import {
-    type LavalinkEventMessage,
     type LavalinkStats,
     type LavalinkWSClientConnectOptions,
     type LavalinkWSClientEvents,
     type LavalinkWSClientOptions,
     LavalinkWSClientState,
     type LavalinkWSMessage,
-    type PlayerUpdateMessage,
     type ReadyMessage,
     type StatsMessage,
 } from './types';
+import { isRecord, isValidNativeWSMessage } from './validators';
 
 const DEFAULT_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_RESUME_TIMEOUT_SECONDS = 60;
@@ -35,6 +34,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
     private userId?: string;
     private reconnectionResolve?: (value: boolean) => void;
     private reconnectAbort?: AbortController;
+    private cancellingSocket: WebSocket | null = null;
     private connectedAt?: number;
     private readyAt?: number;
     private reconnectTry = 0;
@@ -114,7 +114,18 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             });
         };
         socket.onmessage = (event): void => {
-            void this.onSocketMessage(socket, event.data);
+            void this.onSocketMessage(socket, event.data).catch(
+                (cause: unknown): void => {
+                    this.emit(
+                        'error',
+                        cause instanceof Error
+                            ? cause
+                            : new Error('Failed to handle WebSocket message', {
+                                  cause,
+                              }),
+                    );
+                },
+            );
         };
 
         this.socket = socket;
@@ -122,6 +133,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
     }
 
     reconnect(): Promise<boolean> {
+        this.resolveReconnection(false);
         this.state = LavalinkWSClientState.Reconnecting;
         return new Promise<boolean>((resolve): void => {
             this.reconnectionResolve = resolve;
@@ -151,6 +163,9 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return false;
         }
 
+        if (socket.readyState === WebSocket.CONNECTING) {
+            this.cancellingSocket = socket;
+        }
         this.state = LavalinkWSClientState.Disconnecting;
         this.emit('debug', `disconnecting... code=${code}, reason=${reason}`);
         socket.close(code, reason);
@@ -178,15 +193,29 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return;
         }
         this.socket = null;
+        if (this.cancellingSocket === previous) {
+            this.cancellingSocket = null;
+        }
         previous.onopen = null;
-        previous.onerror = null;
-        previous.onclose = null;
         previous.onmessage = null;
-        if (
-            previous.readyState === WebSocket.OPEN ||
-            previous.readyState === WebSocket.CONNECTING
-        ) {
-            previous.terminate();
+
+        if (previous.readyState !== WebSocket.CLOSED) {
+            previous.onerror = (event): void => {
+                void event;
+            };
+            previous.onclose = (): void => {
+                previous.onerror = null;
+                previous.onclose = null;
+            };
+            if (
+                previous.readyState === WebSocket.OPEN ||
+                previous.readyState === WebSocket.CONNECTING
+            ) {
+                previous.terminate();
+            }
+        } else {
+            previous.onerror = null;
+            previous.onclose = null;
         }
     }
 
@@ -236,6 +265,16 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return;
         }
         this.resolveReconnection(false);
+        if (
+            this.state === LavalinkWSClientState.Disconnecting &&
+            this.cancellingSocket === socket
+        ) {
+            this.emit(
+                'debug',
+                'suppressed error from intentional disconnect during handshake',
+            );
+            return;
+        }
         const error =
             event.error instanceof Error
                 ? event.error
@@ -251,6 +290,9 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         socket: WebSocket,
         closeInfo: { code: number; reason: string; wasClean: boolean },
     ): Promise<void> {
+        if (this.cancellingSocket === socket) {
+            this.cancellingSocket = null;
+        }
         if (this.socket !== socket) {
             return;
         }
@@ -309,8 +351,11 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         const { signal } = abortController;
 
         try {
-            while (!signal.aborted) {
-                const done = await this.performReconnectStep(closeInfo, signal);
+            while (!signal.aborted && this.reconnectAbort === abortController) {
+                const done = await this.performReconnectStep(
+                    abortController,
+                    closeInfo,
+                );
                 if (done) {
                     return;
                 }
@@ -323,18 +368,25 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
     }
 
     private async performReconnectStep(
+        abortController: AbortController,
         closeInfo: { code: number; reason: string; wasClean: boolean },
-        signal: AbortSignal,
     ): Promise<boolean> {
         if (!this.shouldReconnect(this.reconnectTry)) {
-            this.finishReconnect(closeInfo, 'ran out of reconnect tries');
+            if (this.reconnectAbort === abortController) {
+                this.finishReconnect(closeInfo, 'ran out of reconnect tries');
+            }
             return true;
         }
 
         this.reconnectTry++;
         const duration = await this.getReconnectDelay(this.reconnectTry);
-        if (signal.aborted) {
-            this.state = LavalinkWSClientState.Idle;
+        if (
+            abortController.signal.aborted ||
+            this.reconnectAbort !== abortController
+        ) {
+            if (this.reconnectAbort === abortController) {
+                this.state = LavalinkWSClientState.Idle;
+            }
             return true;
         }
         if (duration === null) {
@@ -346,9 +398,14 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             'debug',
             `attempting to reconnect in ${duration}ms, try=${this.reconnectTry}`,
         );
-        const waited = await this.waitForReconnectDelay(duration, signal);
-        if (!waited) {
-            this.state = LavalinkWSClientState.Idle;
+        const waited = await this.waitForReconnectDelay(
+            duration,
+            abortController.signal,
+        );
+        if (!waited || this.reconnectAbort !== abortController) {
+            if (this.reconnectAbort === abortController) {
+                this.state = LavalinkWSClientState.Idle;
+            }
             return true;
         }
 
@@ -366,6 +423,43 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return Buffer.from(data).toString('utf8');
         }
         return data.toString('utf8');
+    }
+
+    private async handleReadyMessage(readyMsg: ReadyMessage): Promise<void> {
+        this.reconnectTry = 0;
+        this.readyAt = performance.now();
+        this.state = LavalinkWSClientState.Ready;
+        this.session = this.api.session(readyMsg.sessionId);
+
+        const took =
+            this.connectedAt !== undefined
+                ? performance.now() - this.connectedAt
+                : 0;
+        this.emit('ready', {
+            took,
+            resumed: readyMsg.resumed,
+        });
+
+        try {
+            if (this.options.resuming !== false) {
+                const timeoutSeconds =
+                    typeof this.options.resuming === 'object' &&
+                    this.options.resuming?.timeout !== undefined
+                        ? this.options.resuming.timeout
+                        : DEFAULT_RESUME_TIMEOUT_SECONDS;
+                await this.session.update({
+                    resuming: true,
+                    timeout: timeoutSeconds,
+                });
+            } else {
+                await this.session.update({ resuming: false });
+            }
+        } catch (cause) {
+            this.emit(
+                'error',
+                new Error('Unable to update session', { cause }),
+            );
+        }
     }
 
     private async onSocketMessage(
@@ -388,11 +482,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return;
         }
 
-        if (
-            typeof payload !== 'object' ||
-            payload === null ||
-            typeof (payload as Record<string, unknown>).op !== 'string'
-        ) {
+        if (!isRecord(payload) || typeof payload.op !== 'string') {
             this.emit(
                 'error',
                 new Error('Received malformed WebSocket message without op'),
@@ -400,65 +490,32 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             return;
         }
 
-        const record = payload as Record<string, unknown>;
-        const op = record.op as string;
+        const op = payload.op;
         if (
             !LavalinkWSClient.NATIVE_OPS.includes(
                 op as LavalinkWSMessage['op'],
             )
         ) {
             this.emit('debug', `<<< ${op}: ${text}`);
-            this.emit('pluginMessage', op, record);
+            this.emit('pluginMessage', op, payload);
             return;
         }
 
-        const message = payload as LavalinkWSMessage;
-        if (message.op === 'stats') {
-            this.stats = message as StatsMessage;
-        } else if (message.op === 'ready') {
-            const readyMsg = message as ReadyMessage;
-            this.reconnectTry = 0;
-            this.readyAt = performance.now();
-            this.state = LavalinkWSClientState.Ready;
-            this.session = this.api.session(readyMsg.sessionId);
-
-            const took =
-                this.connectedAt !== undefined
-                    ? performance.now() - this.connectedAt
-                    : 0;
-            this.emit('ready', {
-                took,
-                resumed: Boolean(readyMsg.resumed),
-            });
-
-            try {
-                if (this.options.resuming !== false) {
-                    const timeoutSeconds =
-                        typeof this.options.resuming === 'object' &&
-                        this.options.resuming?.timeout !== undefined
-                            ? this.options.resuming.timeout
-                            : DEFAULT_RESUME_TIMEOUT_SECONDS;
-                    await this.session.update({
-                        resuming: true,
-                        timeout: timeoutSeconds,
-                    });
-                } else {
-                    await this.session.update({ resuming: false });
-                }
-            } catch (cause) {
-                this.emit(
-                    'error',
-                    new Error('Unable to update session', { cause }),
-                );
-            }
-        } else if (message.op === 'playerUpdate') {
-            // Typed narrowing check only; forwarded below via message event.
-            void (message as PlayerUpdateMessage);
-        } else if (message.op === 'event') {
-            void (message as LavalinkEventMessage);
+        if (!isValidNativeWSMessage(payload)) {
+            this.emit(
+                'error',
+                new Error(`Received malformed '${op}' WebSocket message`),
+            );
+            return;
         }
 
-        this.emit('debug', `<<< ${message.op}: ${text}`);
-        this.emit('message', message);
+        if (payload.op === 'stats') {
+            this.stats = payload as StatsMessage;
+        } else if (payload.op === 'ready') {
+            await this.handleReadyMessage(payload);
+        }
+
+        this.emit('debug', `<<< ${payload.op}: ${text}`);
+        this.emit('message', payload);
     }
 }

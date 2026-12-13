@@ -3,7 +3,7 @@ import type { Filters, PlayerEffect } from './types';
 
 export class PlayerEffects {
     readonly player: LavalinkPlayer;
-    private readonly effects: Map<string, Filters> = new Map();
+    private effects: Map<string, Filters> = new Map();
 
     constructor(player: LavalinkPlayer) {
         this.player = player;
@@ -38,13 +38,14 @@ export class PlayerEffects {
         if (this.isEmpty) {
             return false;
         }
+        await this.applyMap(new Map());
         this.effects.clear();
-        await this.apply();
         return true;
     }
 
     async toggle(effect: PlayerEffect): Promise<boolean> {
         const enable = !this.effects.has(effect.id);
+        const nextEffects = new Map(this.effects);
         if (enable) {
             const filterKeys = this.getFilterTypes(effect);
             for (const existing of this.all) {
@@ -52,22 +53,27 @@ export class PlayerEffects {
                     (key): boolean => filterKeys.includes(key),
                 );
                 if (conflicts) {
-                    this.effects.delete(existing.id);
+                    nextEffects.delete(existing.id);
                 }
             }
-            this.effects.set(effect.id, effect.filters);
+            nextEffects.set(effect.id, effect.filters);
         } else {
-            this.effects.delete(effect.id);
+            nextEffects.delete(effect.id);
         }
-        await this.apply();
+        await this.applyMap(nextEffects);
+        this.effects = nextEffects;
         return enable;
     }
 
     async apply(): Promise<void> {
+        await this.applyMap(this.effects);
+    }
+
+    private async applyMap(effectMap: Map<string, Filters>): Promise<void> {
         let filters: Filters = {};
         const mergedPluginFilters: Record<string, unknown> = {};
 
-        for (const effectFilters of this.effects.values()) {
+        for (const effectFilters of effectMap.values()) {
             const { pluginFilters, ...data } = effectFilters;
             filters = Object.assign(filters, data);
             if (pluginFilters) {

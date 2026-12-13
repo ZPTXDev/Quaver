@@ -47,6 +47,7 @@ export default {
                 `[G ${guild.id}] Attempting to recover stuck track at position ${currentPosition}ms`,
             );
 
+            player.memory.recoveringTrack = true;
             player.queue.suppressNextTrackStart = true;
             await player.play(
                 currentTrack,
@@ -55,6 +56,7 @@ export default {
 
             logger.info(`[G ${guild.id}] Successfully recovered stuck track`);
         } catch (error) {
+            delete player.memory.recoveringTrack;
             player.queue.suppressNextTrackStart = false;
             // Recovery failed - skip to next track
             logger.error(

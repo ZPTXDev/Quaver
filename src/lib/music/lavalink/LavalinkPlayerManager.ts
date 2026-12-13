@@ -9,6 +9,20 @@ import {
     type VoiceStateUpdate,
 } from './types';
 
+export class BulkDestroyError extends AggregateError {
+    readonly destroyedCount: number;
+
+    constructor(
+        errors: unknown[],
+        destroyedCount: number,
+        message = 'Failed to destroy one or more players.',
+    ) {
+        super(errors, message);
+        this.name = 'BulkDestroyError';
+        this.destroyedCount = destroyedCount;
+    }
+}
+
 export class LavalinkPlayerManager<
     TNode extends LavalinkNode = LavalinkNode,
 > implements PlayerManager<TNode> {
@@ -83,14 +97,33 @@ export class LavalinkPlayerManager<
         force = false,
     ): Promise<boolean | number> {
         if (guild === undefined) {
-            const players = Array.from(this.cache.values());
-            this.cache.clear();
-            await Promise.allSettled(
-                players.map(
-                    (playerItem): Promise<boolean> => playerItem.api.remove(),
+            const entries = Array.from(this.cache.entries());
+            const results = await Promise.allSettled(
+                entries.map(
+                    ([, playerItem]): Promise<boolean> =>
+                        playerItem.api.remove(),
                 ),
             );
-            return players.length;
+            let destroyedCount = 0;
+            const errors: unknown[] = [];
+            for (let i = 0; i < entries.length; i++) {
+                const [guildId, playerItem] = entries[i];
+                const result = results[i];
+                if (result.status === 'fulfilled') {
+                    if (this.cache.get(guildId) === playerItem) {
+                        this.cache.delete(guildId);
+                    }
+                    if (result.value) {
+                        destroyedCount++;
+                    }
+                } else {
+                    errors.push(result.reason);
+                }
+            }
+            if (errors.length > 0) {
+                throw new BulkDestroyError(errors, destroyedCount);
+            }
+            return destroyedCount;
         }
 
         const guildId = getId(guild);

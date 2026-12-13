@@ -19,6 +19,15 @@ export default {
         track: QuaverSong,
         reason: 'cleanup' | 'finished' | 'loadFailed' | 'replaced' | 'stopped',
     ): Promise<void> {
+        // Consume recovery ownership before the first await so a replayed trackStart cannot clear it first
+        const isRecoveringEnd =
+            (reason === 'loadFailed' || reason === 'replaced') &&
+            Boolean(queue.player.memory.recoveringTrack);
+        if (isRecoveringEnd) {
+            delete queue.player.memory.recoveringTrack;
+            return;
+        }
+
         const guild = await QuaverGuild.wrap(queue.player.guild);
         const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         delete queue.player.memory.skip;
@@ -74,10 +83,6 @@ export default {
 
         // Handle load failures
         if (reason === 'loadFailed') {
-            if (queue.player.memory.recoveringTrack) {
-                delete queue.player.memory.recoveringTrack;
-                return;
-            }
             // If ad failed to load, skip silently
             if (isAdTrack) {
                 queue.player.memory.isAdPlaying = false;
@@ -180,7 +185,12 @@ export default {
             if (mayStartNext[reason]) {
                 await queue.next();
                 guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());
-            } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+            } else if (
+                reason !== 'stopped' &&
+                reason !== 'replaced' &&
+                queue.isEmpty &&
+                queue.current
+            ) {
                 // Even if we don't advance, check if queue is empty and emit finish event
                 // Only do this if there's a current track (to avoid double-emitting)
                 // Don't emit finish for 'stopped' reason as that's used during skip operations
@@ -484,11 +494,16 @@ export default {
             if (!hasNext) {
                 logger.info(`[G ${guild.id}] Queue finished`);
             }
-        } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+        } else if (
+            reason !== 'stopped' &&
+            reason !== 'replaced' &&
+            queue.isEmpty &&
+            queue.current
+        ) {
             // Even if we don't advance, check if queue is empty and emit finish event
             // Only do this if there's a current track (to avoid double-emitting)
-            // Don't emit finish for 'stopped' reason as that's used during skip operations
-            // where the queue is manually advanced afterward (race condition prevention)
+            // Don't emit finish for 'stopped' or 'replaced' reasons as playback is
+            // either manually advanced afterward or already replaced by another track
             queue.current = null;
             queue.emit('finish');
             guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());

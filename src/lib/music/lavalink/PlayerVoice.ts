@@ -26,6 +26,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
     latency = -1;
     server: VoiceState | null = null;
     voiceUpdate: StoredVoiceUpdate = {};
+    private submittedVoiceKey: string | null = null;
 
     constructor(player: LavalinkPlayer) {
         super();
@@ -37,6 +38,7 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
         options: VoiceConnectOptions = {},
     ): this {
         this.voiceUpdate = {};
+        this.submittedVoiceKey = null;
         const channelId = channel ? getId(channel) : null;
         this.player.node.emit('debug', {
             system: 'player',
@@ -72,27 +74,23 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
             if (update.user_id !== this.player.node.userId) {
                 return false;
             }
-            const channel = update.channel_id;
-            if (!channel) {
-                if (this.channelId) {
-                    this.emit('channelLeave', this.channelId);
-                    this.channelId = null;
-                    this.voiceUpdate = {};
+            this.applyVoiceChannelUpdate(update.channel_id);
+            const previousSessionId = this.voiceUpdate.sessionId;
+            this.voiceUpdate.sessionId = update.session_id;
+
+            const voiceKey = this.buildVoiceKey();
+            if (voiceKey) {
+                if (this.submittedVoiceKey === voiceKey) {
+                    return false;
                 }
-            } else if (!this.channelId) {
-                this.channelId = channel;
-                this.emit('channelJoin', channel);
-            } else if (channel !== this.channelId) {
-                this.emit('channelMove', this.channelId, channel);
-                this.channelId = channel;
-            }
-            if (this.voiceUpdate.sessionId === update.session_id) {
+            } else if (previousSessionId === update.session_id) {
                 return false;
             }
-            this.voiceUpdate.sessionId = update.session_id;
         }
 
+        const voiceKey = this.buildVoiceKey();
         if (
+            voiceKey &&
             this.channelId &&
             this.voiceUpdate.event?.endpoint &&
             this.voiceUpdate.sessionId
@@ -111,9 +109,40 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
                     channelId: this.channelId,
                 },
             });
+            this.submittedVoiceKey = voiceKey;
             this.player.patch(data);
         }
 
         return true;
+    }
+
+    private applyVoiceChannelUpdate(channel: string | null): void {
+        if (!channel) {
+            if (this.channelId) {
+                this.emit('channelLeave', this.channelId);
+                this.channelId = null;
+                this.voiceUpdate = {};
+                this.submittedVoiceKey = null;
+            }
+            return;
+        }
+        if (!this.channelId) {
+            this.channelId = channel;
+            this.emit('channelJoin', channel);
+        } else if (channel !== this.channelId) {
+            this.emit('channelMove', this.channelId, channel);
+            this.channelId = channel;
+        }
+    }
+
+    private buildVoiceKey(): string | null {
+        if (
+            !this.channelId ||
+            !this.voiceUpdate.event?.endpoint ||
+            !this.voiceUpdate.sessionId
+        ) {
+            return null;
+        }
+        return `${this.channelId}\0${this.voiceUpdate.sessionId}\0${this.voiceUpdate.event.token}\0${this.voiceUpdate.event.endpoint}`;
     }
 }
