@@ -15,6 +15,16 @@ export default new ButtonHandler()
     .setExecute(async function (interaction): Promise<void> {
         const guild = await QuaverGuild.wrap(interaction.guild);
         const player = await guild.getPlayer();
+        // Check if this is an old player control message
+        if (player.memory.currentNowPlayingMessageId &&
+            interaction.message.id !== player.memory.currentNowPlayingMessageId) {
+            await interaction.replyHandler.reply(
+                guild.locale('DISCORD.INTERACTION.EXPIRED'),
+                { type: MessageOptionsBuilderType.Error, ephemeral: true },
+            );
+            return;
+        }
+        const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         if (!player.queue.current || (!player.playing && !player.paused)) {
             await interaction.replyHandler.reply(
                 guild.locale('MUSIC.PLAYER.PLAYING.NOTHING'),
@@ -49,6 +59,7 @@ export default new ButtonHandler()
             if (skip.users.length >= skip.required) {
                 const response = await player.skipCurrentTrack(
                     interaction.user,
+                    showArtist,
                 );
                 switch (response) {
                     case PlayerResponse.RestartInProgress:
@@ -76,7 +87,7 @@ export default new ButtonHandler()
                         await interaction.replyHandler.reply(
                             `${guild.locale(
                                 'CMD.SKIP.RESPONSE.SUCCESS.VOTED',
-                                getTrackMarkdownLocaleString(track),
+                                getTrackMarkdownLocaleString(track, showArtist),
                             )}\n${guild.locale(
                                 'MISC.ADDED_BY',
                                 track.requesterId,
@@ -93,7 +104,7 @@ export default new ButtonHandler()
             await interaction.replyHandler.reply(
                 guild.locale(
                     'CMD.SKIP.RESPONSE.VOTED.SUCCESS',
-                    getTrackMarkdownLocaleString(track),
+                    getTrackMarkdownLocaleString(track, showArtist),
                     skip.users.length.toString(),
                     skip.required.toString(),
                 ),
@@ -101,7 +112,7 @@ export default new ButtonHandler()
             );
             return;
         }
-        const response = await player.skipCurrentTrack(interaction.user);
+        const response = await player.skipCurrentTrack(interaction.user, showArtist);
         switch (response) {
             case PlayerResponse.RestartInProgress:
                 await interaction.replyHandler.reply(
@@ -124,7 +135,7 @@ export default new ButtonHandler()
                             : requesterStatus === RequesterStatus.ManagerBypass
                               ? 'CMD.SKIP.RESPONSE.SUCCESS.MANAGER'
                               : 'CMD.SKIP.RESPONSE.SUCCESS.FORCED',
-                        getTrackMarkdownLocaleString(track),
+                        getTrackMarkdownLocaleString(track, showArtist),
                     )}${
                         requesterStatus !== RequesterStatus.Requester
                             ? `\n${guild.locale(
@@ -134,6 +145,7 @@ export default new ButtonHandler()
                             : ''
                     }`,
                     {
+                        type: MessageOptionsBuilderType.Success,
                         force: ForceType.FollowUp,
                     },
                 );

@@ -32,7 +32,7 @@ jobs:
         with:
           version: '8.15.9'
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'pnpm'
@@ -43,8 +43,8 @@ jobs:
         with:
           reporter: github-check
           tool_name: ESLint (${{ matrix.node-version }})
-  pnpm-buildable:
-    name: Check buildable with pnpm
+  pnpm-tests:
+    name: Run unit tests with pnpm
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -63,9 +63,45 @@ jobs:
           cache: 'pnpm'
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
+      - name: Run unit tests
+        run: pnpm run test:run
+  bun-tests:
+    name: Run unit tests with Bun
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: bun install
+      - name: Run unit tests
+        run: bun run test:run
+  pnpm-buildable:
+    needs: [ pnpm-tests, bun-tests ]
+    name: Check buildable with pnpm
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [ 22, 24 ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: '8.15.9'
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'pnpm'
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
       - name: Build
         run: pnpm run build
   bun-buildable:
+    needs: [ pnpm-tests, bun-tests ]
     name: Check buildable with Bun
     runs-on: ubuntu-latest
     steps:

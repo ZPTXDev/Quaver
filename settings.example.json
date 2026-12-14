@@ -36,7 +36,11 @@
     "website": "",
     "live": "",
     "bassboost": "",
-    "nightcore": ""
+    "nightcore": "",
+    "volume_high": "🔊",
+    "volume_medium": "🔉",
+    "volume_low": "🔈",
+    "volume_muted": "🔇"
   },
   "status": {
     "presence": "online",
@@ -71,6 +75,14 @@
       "enabled": true,
       "whitelist": false,
       "premium": false
+    },
+    "autoplay": {
+      "enabled": true,
+      "whitelist": false,
+      "premium": false,
+      "provider": "listenbrainz",
+      "listenbrainzToken": "",
+      "lastfmApiKey": ""
     },
     "stay": {
       "enabled": true,
