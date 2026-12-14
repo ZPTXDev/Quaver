@@ -1,9 +1,6 @@
 import type { ClientEvents } from 'discord.js';
-import {
-    type AcceptedEventTypes,
-    BaseHandler,
-    type GenericExecuteFunction,
-} from '.';
+import { BaseHandler, type GenericExecuteFunction } from './BaseHandler';
+import type { AcceptedEventTypes } from './types';
 
 type GenericEventExecuteFunction<K extends keyof ClientEvents> = (
     this: EventHandler<K>,

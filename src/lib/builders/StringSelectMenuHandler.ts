@@ -1,6 +1,6 @@
 import type { QuaverInteraction } from '#src/lib/interactions';
 import type { StringSelectMenuInteraction } from 'discord.js';
-import { BaseHandler } from '.';
+import { BaseHandler } from './BaseHandler';
 
 type GenericStringSelectMenuExecuteFunction = (
     this: StringSelectMenuHandler,

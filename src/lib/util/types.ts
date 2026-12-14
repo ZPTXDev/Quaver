@@ -1,5 +1,4 @@
-import type { QuaverPlayer } from '#src/lib/music';
-import type { Queue, Song } from '@lavaclient/plugin-queue';
+import type { QuaverQueue, Song } from '#src/lib/music';
 import type {
     ActionRowBuilder,
     ContainerBuilder,
@@ -37,16 +36,18 @@ export type SettingsPageFormatOptions = SettingsPageGenericOptions & {
 };
 
 export type SettingsPageOptions =
-    | 'premium'
+    | 'autolyrics'
+    | 'autoplay'
+    | 'controls'
+    | 'dj'
+    | 'format'
     | 'language'
     | 'notifyin247'
     | 'pausealone247'
-    | 'format'
-    | 'dj'
-    | 'source'
-    | 'autolyrics'
+    | 'premium'
+    | 'showsourcelabels'
     | 'smartqueue'
-    | 'controls';
+    | 'source';
 
 export type SettingsPage = {
     current: string;
@@ -63,11 +64,7 @@ export type QuaverSong = Song & {
     requesterAvatar?: string;
     id?: string;
     isAd?: boolean;
+    wasAutoplay?: boolean;
 };
 
-export type QuaverQueue = Queue & {
-    channel?: QuaverChannels;
-    player: QuaverPlayer;
-    current: QuaverSong;
-    tracks: QuaverSong[];
-};
+export type { QuaverQueue };

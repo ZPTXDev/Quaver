@@ -2,7 +2,12 @@ import { MessageOptionsBuilderType } from '#src/lib';
 import { data } from '#src/lib/data';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
-import { LoopType, type QuaverQueue } from '#src/lib/music';
+import {
+    LoopType,
+    MAX_TRACK_RECOVERY_ATTEMPTS,
+    mayStartNext,
+    type QuaverQueue,
+} from '#src/lib/music';
 import {
     getPremiumURL,
     getTrackMarkdownLocaleString,
@@ -10,7 +15,6 @@ import {
     settings,
 } from '#src/lib/util';
 import type { Collection, GuildMember, Snowflake } from 'discord.js';
-import { mayStartNext } from 'lavalink-protocol';
 
 export default {
     name: 'queueTrackEnd',
@@ -20,10 +24,82 @@ export default {
         track: QuaverSong,
         reason: 'cleanup' | 'finished' | 'loadFailed' | 'replaced' | 'stopped',
     ): Promise<void> {
+        // Consume recovery ownership before the first await so a replayed trackStart cannot clear it first
+        const recovery = queue.player.memory.recoveringTrack;
+        const attempts = queue.player.memory.recoveryAttempts;
+        const matchesRecoveryTrack =
+            Boolean(recovery) &&
+            recovery.attempt === queue.playbackAttempt &&
+            recovery.encoded === track.encoded &&
+            (recovery.id === undefined ||
+                track.id === undefined ||
+                recovery.id === track.id);
+        const withinBudget =
+            !attempts ||
+            attempts.attempt !== queue.playbackAttempt ||
+            attempts.count <= MAX_TRACK_RECOVERY_ATTEMPTS;
+        if (
+            (reason === 'loadFailed' || reason === 'replaced') &&
+            matchesRecoveryTrack
+        ) {
+            delete queue.player.memory.recoveringTrack;
+            if (reason === 'replaced' || withinBudget) {
+                return;
+            }
+        }
+
         const guild = await QuaverGuild.wrap(queue.player.guild);
+        const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         delete queue.player.memory.skip;
 
         const isAdTrack = queue.player.isAdTrack(track);
+
+        // Check for premature track ending (likely due to long pause resume issue)
+        // If track "finished" but player position is significantly before the track's actual end
+        if (
+            reason === 'finished' &&
+            !isAdTrack &&
+            !track.info.isStream &&
+            track.info.length > 0
+        ) {
+            const position = queue.player.position || 0;
+            const timeRemaining = track.info.length - position;
+
+            // If more than 10 seconds remain, this is a premature end
+            // Check if this happened shortly after resuming from a long pause
+            if (timeRemaining > 10000) {
+                const timeSinceResume = queue.player.memory.lastResumeTime
+                    ? Date.now() - queue.player.memory.lastResumeTime
+                    : Infinity;
+                const lastPauseDuration = queue.player.memory.lastPauseDuration || 0;
+
+                // If we resumed within the last 30 seconds and were paused for more than 1 minute
+                // This is likely the Lavalink resume bug where the audio stream dies
+                if (timeSinceResume < 30000 && lastPauseDuration > 60000) {
+                    logger.warn(
+                        `[G ${guild.id}] Track ended prematurely after long pause (${Math.round(lastPauseDuration / 1000)}s pause, ${Math.round(timeRemaining / 1000)}s remaining) - replaying from position`,
+                    );
+
+                    try {
+                        // Replay the track from where it was
+                        await queue.player.play(track);
+                        if (position > 0) {
+                            await queue.player.seek(position);
+                        }
+                        // Clear the resume tracking to prevent repeated replays
+                        delete queue.player.memory.lastResumeTime;
+                        delete queue.player.memory.lastPauseDuration;
+                        return;
+                    } catch (error) {
+                        logger.error(
+                            `[G ${guild.id}] Failed to replay track after premature end:`,
+                            error,
+                        );
+                        // Fall through to normal handling
+                    }
+                }
+            }
+        }
 
         // Handle load failures
         if (reason === 'loadFailed') {
@@ -58,10 +134,32 @@ export default {
             await queue.player.sendMessage(
                 guild.locale(
                     'MUSIC.PLAYER.TRACK_SKIPPED_ERROR',
-                    getTrackMarkdownLocaleString(track),
+                    getTrackMarkdownLocaleString(track, showArtist),
                 ),
                 { type: MessageOptionsBuilderType.Warning },
             );
+
+            // Add failed track to autoplay history to prevent re-recommendation
+            if (queue.player.memory.isAutoplayActive && track) {
+                if (!queue.player.memory.autoplayHistory) {
+                    queue.player.memory.autoplayHistory = [];
+                }
+                queue.player.memory.autoplayHistory.push(track);
+
+                // Track autoplay failures separately
+                queue.player.memory.autoplayFailureCount =
+                    (queue.player.memory.autoplayFailureCount || 0) + 1;
+
+                logger.info(`[G ${guild.id}] Autoplay failure count: ${queue.player.memory.autoplayFailureCount}`);
+
+                // Stop autoplay after 5 consecutive failures to prevent loops
+                if (queue.player.memory.autoplayFailureCount >= 5) {
+                    logger.warn(`[G ${guild.id}] Stopping autoplay due to repeated failures`);
+                    queue.player.memory.isAutoplayActive = false;
+                    queue.player.memory.autoplayQueue = [];
+                    queue.player.memory.autoplayFailureCount = 0;
+                }
+            }
 
             queue.player.memory.failureCount =
                 (queue.player.memory.failureCount || 0) + 1;
@@ -107,7 +205,12 @@ export default {
             if (mayStartNext[reason]) {
                 await queue.next();
                 guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());
-            } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+            } else if (
+                reason !== 'stopped' &&
+                reason !== 'replaced' &&
+                queue.isEmpty &&
+                queue.current
+            ) {
                 // Even if we don't advance, check if queue is empty and emit finish event
                 // Only do this if there's a current track (to avoid double-emitting)
                 // Don't emit finish for 'stopped' reason as that's used during skip operations
@@ -148,6 +251,31 @@ export default {
 
             // Clean up the trackStartTime
             delete queue.player.memory.trackStartTime;
+
+            // Store the last non-ad track for autoplay seed
+            // This needs to happen here because by the time queueFinish fires,
+            // queue.last and queue.previous may be cleared
+            if (!isAdTrack && track) {
+                queue.player.memory.lastPlayedTrack = track;
+            }
+
+            // Add track to history when it finishes naturally (not skipped or replaced)
+            // Skip ads from history, but include autoplay tracks
+            if (reason === 'finished' && !isAdTrack) {
+                if (!queue.player.memory.trackHistory) {
+                    queue.player.memory.trackHistory = [];
+                }
+                // Mark if this was an autoplayed track (requested by the bot, not by a user)
+                const trackToAdd = { ...track };
+                if (track.requesterId === queue.player.client.user.id) {
+                    trackToAdd.wasAutoplay = true;
+                }
+                queue.player.memory.trackHistory.push(trackToAdd);
+                // Keep only last 100 tracks
+                if (queue.player.memory.trackHistory.length > 100) {
+                    queue.player.memory.trackHistory.shift();
+                }
+            }
         }
 
         // Only check for ad insertion when a track finishes naturally
@@ -309,6 +437,11 @@ export default {
             delete queue.player.memory.failureCount;
         }
 
+        // Clear autoplay failure count on successful track
+        if (queue.player.memory.isAutoplayActive && queue.player.memory.autoplayFailureCount) {
+            queue.player.memory.autoplayFailureCount = 0;
+        }
+
         // Check if alone in voice channel
         let voiceChannel = guild.channels.cache.get(
             queue.player.voice.channelId,
@@ -356,16 +489,41 @@ export default {
 
         // Advance to next track only if the reason warrants it
         if (mayStartNext[reason]) {
+            // If autoplay is active and main queue is empty, add next autoplay track
+            if (
+                queue.player.memory.isAutoplayActive &&
+                queue.isEmpty &&
+                queue.player.memory.autoplayQueue?.length > 0
+            ) {
+                const nextAutoplayTrack = queue.player.memory.autoplayQueue.shift();
+                if (nextAutoplayTrack) {
+                    queue.add(nextAutoplayTrack);
+
+                    // Add to history for deduplication
+                    if (!queue.player.memory.autoplayHistory) {
+                        queue.player.memory.autoplayHistory = [];
+                    }
+                    if (track) {
+                        queue.player.memory.autoplayHistory.push(track);
+                    }
+                }
+            }
+
             const hasNext = await queue.next();
             guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());
             if (!hasNext) {
                 logger.info(`[G ${guild.id}] Queue finished`);
             }
-        } else if (reason !== 'stopped' && queue.isEmpty && queue.current) {
+        } else if (
+            reason !== 'stopped' &&
+            reason !== 'replaced' &&
+            queue.isEmpty &&
+            queue.current
+        ) {
             // Even if we don't advance, check if queue is empty and emit finish event
             // Only do this if there's a current track (to avoid double-emitting)
-            // Don't emit finish for 'stopped' reason as that's used during skip operations
-            // where the queue is manually advanced afterward (race condition prevention)
+            // Don't emit finish for 'stopped' or 'replaced' reasons as playback is
+            // either manually advanced afterward or already replaced by another track
             queue.current = null;
             queue.emit('finish');
             guild.sendWebUpdate('queueUpdate', queue.player.decorateQueue());

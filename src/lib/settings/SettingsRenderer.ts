@@ -22,7 +22,7 @@ import {
     TextDisplayBuilder,
     UserSelectMenuBuilder,
 } from 'discord.js';
-import { SettingsCategory } from '.';
+import { SettingsCategory } from './types';
 
 export class SettingsRenderer {
     public static renderMainMenu(
@@ -153,11 +153,11 @@ export class SettingsRenderer {
     ): Promise<SectionBuilder[]> {
         const premiumEnabled =
             settings.premiumEnabled &&
-            ['autolyrics', 'stay', 'smartqueue'].some(
+            ['autolyrics', 'autoplay', 'smartqueue', 'stay'].some(
                 (feature: string): boolean => {
                     const f =
                         settings.features[
-                            feature as 'autolyrics' | 'stay' | 'smartqueue'
+                            feature as 'autolyrics' | 'autoplay' | 'smartqueue' | 'stay'
                         ];
                     return f.enabled && f.whitelist && f.premium;
                 },
@@ -168,6 +168,8 @@ export class SettingsRenderer {
             [WhitelistStatus.Permanent, WhitelistStatus.Temporary].includes(
                 await guild.features.checkWhitelisted('premium'),
             );
+        const silentMessages =
+            (await guild.settings.get<boolean>('silentmessages')) ?? true;
         return [
             ...(premiumEnabled && (isPremium || premiumURL)
                 ? [
@@ -198,6 +200,15 @@ export class SettingsRenderer {
                 'dj',
                 guild.locale('MISC.SET'),
             ),
+            this.createItemSection(
+                guild,
+                SettingsCategory.General,
+                'silentmessages',
+                guild.locale(
+                    silentMessages ? 'MISC.ENABLED' : 'MISC.DISABLED',
+                ),
+                silentMessages ? ButtonStyle.Success : ButtonStyle.Danger,
+            ),
         ];
     }
 
@@ -211,6 +222,8 @@ export class SettingsRenderer {
         const source =
             (await guild.settings.get<string>('source')) ??
             Object.keys(acceptableSources)[0];
+        const autoplay =
+            (await guild.settings.get<boolean>('autoplay')) ?? false;
         const smartQueue =
             (await guild.settings.get<boolean>('smartqueue')) ?? false;
         return [
@@ -244,6 +257,19 @@ export class SettingsRenderer {
                     `MISC.SOURCES.${source.toUpperCase()}` as LocaleKey,
                 ),
             ),
+            ...(settings.features.autoplay.enabled
+                ? [
+                      this.createItemSection(
+                          guild,
+                          SettingsCategory.Playback,
+                          'autoplay',
+                          guild.locale(
+                              autoplay ? 'MISC.ENABLED' : 'MISC.DISABLED',
+                          ),
+                          autoplay ? ButtonStyle.Success : ButtonStyle.Danger,
+                      ),
+                  ]
+                : []),
             ...(settings.features.smartqueue.enabled
                 ? [
                       this.createItemSection(
@@ -264,10 +290,31 @@ export class SettingsRenderer {
         guild: QuaverGuild<Initialized> & Guild,
     ): Promise<SectionBuilder[]> {
         const format = (await guild.settings.get<string>('format')) ?? 'simple';
+        const showArtist =
+            (await guild.settings.get<boolean>('showartist')) ?? true;
         const autoLyrics =
             (await guild.settings.get<boolean>('autolyrics')) ?? false;
         const controls =
             (await guild.settings.get<boolean>('controls')) ?? true;
+
+        // Check if all available source emojis are configured
+        const availableSources = Object.keys(acceptableSources);
+        const allSourceEmojisConfigured = availableSources.every(
+            (source): boolean => !!settings.emojis[source as keyof typeof settings.emojis]
+        );
+
+        // Default to true if all emojis are configured, false otherwise
+        const showSourceLabelsDefault = allSourceEmojisConfigured;
+        const showSourceLabels =
+            (await guild.settings.get<boolean>('showsourcelabels')) ?? showSourceLabelsDefault;
+
+        // If not all emojis are configured, hide the setting and force it to false
+        const showSourceLabelsEffective = allSourceEmojisConfigured ? showSourceLabels : false;
+        if (!allSourceEmojisConfigured && showSourceLabels) {
+            // Force disable if emojis are not configured
+            await guild.settings.set('showsourcelabels', false);
+        }
+
         return [
             this.createItemSection(
                 guild,
@@ -281,6 +328,15 @@ export class SettingsRenderer {
                           'CMD.SETTINGS.MISC.CONTENT.SETTINGS.FORMAT.OPTIONS.DETAILED',
                       ),
             ),
+            this.createItemSection(
+                guild,
+                SettingsCategory.Content,
+                'showartist',
+                guild.locale(
+                    showArtist ? 'MISC.ENABLED' : 'MISC.DISABLED',
+                ),
+                showArtist ? ButtonStyle.Success : ButtonStyle.Danger,
+            ),
             ...(settings.features.autolyrics.enabled
                 ? [
                       this.createItemSection(
@@ -291,6 +347,19 @@ export class SettingsRenderer {
                               autoLyrics ? 'MISC.ENABLED' : 'MISC.DISABLED',
                           ),
                           autoLyrics ? ButtonStyle.Success : ButtonStyle.Danger,
+                      ),
+                  ]
+                : []),
+            ...(allSourceEmojisConfigured
+                ? [
+                      this.createItemSection(
+                          guild,
+                          SettingsCategory.Content,
+                          'showsourcelabels',
+                          guild.locale(
+                              showSourceLabelsEffective ? 'MISC.ENABLED' : 'MISC.DISABLED',
+                          ),
+                          showSourceLabelsEffective ? ButtonStyle.Success : ButtonStyle.Danger,
                       ),
                   ]
                 : []),

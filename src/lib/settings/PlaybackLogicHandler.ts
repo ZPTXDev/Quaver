@@ -1,4 +1,4 @@
-import { ForceType, MessageOptionsBuilderType } from '#src/lib';
+import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import type { LocaleKey } from '#src/lib/locales';
@@ -14,7 +14,8 @@ import {
     type ModalSubmitInteraction,
     StringSelectMenuBuilder,
 } from 'discord.js';
-import { SettingsCategory, SettingsRenderer } from '.';
+import { SettingsRenderer } from './SettingsRenderer';
+import { SettingsCategory } from './types';
 
 export class PlaybackLogicHandler {
     public static async handleButtonPress(
@@ -73,6 +74,71 @@ export class PlaybackLogicHandler {
                                 ),
                             ),
                     ),
+                );
+                return;
+            }
+            case 'autoplay': {
+                const autoplay =
+                    (await guild.settings.get<boolean>('autoplay')) ?? false;
+                if (!autoplay) {
+                    if (!settings.features.autoplay.enabled) {
+                        await interaction.replyHandler.reply(
+                            guild.locale('FEATURE.DISABLED.DEFAULT'),
+                            { type: MessageOptionsBuilderType.Error },
+                        );
+                        return;
+                    }
+                    const whitelisted =
+                        await guild.features.checkWhitelisted('autoplay');
+                    if (
+                        whitelisted === WhitelistStatus.NotWhitelisted ||
+                        whitelisted === WhitelistStatus.Expired
+                    ) {
+                        if (
+                            settings.features.autoplay.premium &&
+                            settings.premiumEnabled
+                        ) {
+                            const premiumURL = getPremiumURL(guild.id);
+                            if (premiumURL) {
+                                await interaction.replyHandler.reply(
+                                    new ContainerBuilder()
+                                        .addTextDisplayComponents(
+                                            guild.builders.textDisplayLocale(
+                                                'FEATURE.NO_PERMISSION.PREMIUM',
+                                            ),
+                                        )
+                                        .addActionRowComponents(
+                                            new ActionRowBuilder<ButtonBuilder>().setComponents(
+                                                guild.builders
+                                                    .buttonLocale(
+                                                        'MISC.GET_PREMIUM',
+                                                    )
+                                                    .setStyle(ButtonStyle.Link)
+                                                    .setURL(premiumURL),
+                                            ),
+                                        ),
+                                    { type: MessageOptionsBuilderType.Error },
+                                );
+                                return;
+                            }
+                        }
+                        await interaction.replyHandler.reply(
+                            guild.locale('FEATURE.NO_PERMISSION.DEFAULT'),
+                            { type: MessageOptionsBuilderType.Error },
+                        );
+                        return;
+                    }
+                }
+                await guild.settings.set('autoplay', !autoplay);
+                guild.sendWebUpdate('autoPlayFeatureUpdate', {
+                    enabled: !autoplay,
+                });
+                await interaction.replyHandler.reply(
+                    await SettingsRenderer.renderSubMenu(
+                        await QuaverGuild.wrap(interaction.guild),
+                        SettingsCategory.Playback,
+                    ),
+                    { force: ForceType.Update },
                 );
                 return;
             }

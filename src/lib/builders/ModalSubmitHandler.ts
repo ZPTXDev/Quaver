@@ -1,6 +1,6 @@
 import type { QuaverInteraction } from '#src/lib/interactions';
 import type { ModalSubmitInteraction } from 'discord.js';
-import { BaseHandler } from '.';
+import { BaseHandler } from './BaseHandler';
 
 type GenericModalSubmitExecuteFunction = (
     this: ModalSubmitHandler,

@@ -119,3 +119,38 @@ Take a look at our [Crowdin project](https://translate.zptx.dev).
 # 📝 Contributing
 
 Refer to [CONTRIBUTING.md](CONTRIBUTING.md).
+
+# 🧪 Testing
+
+Quaver uses [Vitest](https://vitest.dev/) for unit testing. The test suite runs out of the box without manual configuration and covers schemas, core handlers, guild features, settings, background services, the built-in Lavalink v4 client and cluster failover, music events, and utilities across 33 test files. See [TESTING.md](TESTING.md) for full details.
+
+## Running Tests
+
+```bash
+# Run tests in watch mode
+pnpm test
+
+# Run tests once
+pnpm run test:run
+
+# Run tests with UI
+pnpm run test:ui
+
+# Run tests with coverage
+pnpm run test:coverage
+```
+
+## Writing Tests
+
+Tests are located in `__tests__` directories next to the modules they test. For example:
+- `src/lib/util/__tests__/util.test.ts` - Tests for `src/lib/util/util.ts`
+- `src/lib/locales/__tests__/locales.test.ts` - Tests for `src/lib/locales/index.ts`
+
+When writing tests:
+- Use semantic test descriptions
+- Test both success and failure cases
+- Keep tests isolated and independent using mocks and fake timers rather than live Discord/Lavalink connections
+
+## Compatibility
+
+The test suite works with both Node.js (via `pnpm`) and Bun (`bun run test:run` / `bun run test:coverage`, rather than `bun test`). Vitest was chosen for its TypeScript support, module mocking, and cross-runtime compatibility.

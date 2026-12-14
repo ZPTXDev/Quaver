@@ -1,12 +1,9 @@
-import { load as effectsLoad } from '@lavaclient/plugin-effects';
-import { load as queueLoad } from '@lavaclient/plugin-queue';
 import { getAbsoluteFileURL, msToTime, msToTimeString, parseTimeString, } from '@zptxdev/zptx-lib';
 import { createCache } from 'cache-manager';
 import { KeyvCacheableMemory } from 'cacheable';
 import { Collection, GatewayIntentBits, type Guild, PermissionsBitField } from 'discord.js';
 import { default as express, type Express, type Request, type Response } from 'express';
 import Keyv from 'keyv';
-import type { ClientEvents, NodeEvents } from 'lavaclient';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -23,7 +20,12 @@ import { QuaverGuild, type WhitelistedFeatures, WhitelistStatus, type Initialize
 import type { InteractionHandlerMapsFlat } from './lib/interactions';
 import { setLocales } from './lib/locales';
 import { logger } from './lib/logger';
-import type { QuaverNode, QuaverPlayer } from './lib/music';
+import {
+    QuaverCluster,
+    type QuaverNode,
+    type QuaverNodeEvents,
+    type QuaverPlayer,
+} from './lib/music';
 import { startup, updateHandler } from './lib/state';
 import {
     loadVersion,
@@ -36,7 +38,7 @@ import {
 } from './lib/util';
 
 type QuaverMusicEvent = {
-    name: keyof NodeEvents;
+    name: keyof QuaverNodeEvents;
     once: boolean;
     execute(...args: unknown[]): void | Promise<void>;
 };
@@ -49,11 +51,6 @@ startup.startTime = Date.now();
 logger.info(`Starting ${colors.magenta(`Quaver ${version.version}`)}...`);
 
 const spinner = yoctoSpinner();
-
-spinner.start(`Loading ${colors.cyan('lavaclient plugins')}`);
-effectsLoad();
-queueLoad();
-spinner.success();
 
 spinner.start(`Setting up ${colors.cyan('data handler')}`);
 data.guild = new DataHandler({
@@ -750,7 +747,10 @@ const requiredPlugins = [
     'youtube-plugin',
     'java-lyrics-plugin',
 ];
-const info = await client.music.api.info();
+const info =
+    client.music instanceof QuaverCluster
+        ? await client.music.fetchNodeInfo()
+        : await client.music.api.info();
 if (
     info.plugins.length === 0 ||
     !requiredPlugins.every(
@@ -978,6 +978,9 @@ const consoleCommands: Record<
             case 'autolyrics':
                 featureName = 'Auto Lyrics';
                 break;
+            case 'autoplay':
+                featureName = 'Auto-play';
+                break;
             case 'smartqueue':
                 featureName = 'Smart Queue';
         }
@@ -1135,7 +1138,7 @@ spinner.start(`Loading ${colors.cyan('event handlers')}`);
 await client.loadEvents(import.meta.url, ['events']);
 spinner.success();
 
-spinner.start(`Loading ${colors.cyan('lavaclient event handlers')}`);
+spinner.start(`Loading ${colors.cyan('Lavalink event handlers')}`);
 const musicEventFiles = readdirSync(
     getAbsoluteFileURL(import.meta.url, ['events', 'music']),
 ).filter((file): boolean => file.endsWith('.mjs'));
@@ -1149,13 +1152,13 @@ for await (const file of musicEventFiles) {
     );
     if (event.default.once) {
         client.music.once(
-            event.default.name as keyof ClientEvents,
+            event.default.name,
             (...args: unknown[]): void | Promise<void> =>
                 event.default.execute(...args),
         );
     } else {
         client.music.on(
-            event.default.name as keyof ClientEvents,
+            event.default.name,
             (...args: unknown[]): void | Promise<void> =>
                 event.default.execute(...args),
         );

@@ -1,17 +1,17 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
 import {
     MessageOptionsBuilderType,
-    type QuaverClient,
     ReplyHandler,
-} from '#src/lib';
-import {
-    type AutocompleteHandler,
-    type ButtonHandler,
-    type ChatInputCommandHandler,
-    EventHandler,
-    type ModalSubmitHandler,
-    type RoleSelectMenuHandler,
-    type StringSelectMenuHandler,
+} from '#src/lib/ReplyHandler';
+import type {
+    AutocompleteHandler,
+    ButtonHandler,
+    ChatInputCommandHandler,
+    ModalSubmitHandler,
+    RoleSelectMenuHandler,
+    StringSelectMenuHandler,
 } from '#src/lib/builders';
+import { EventHandler } from '#src/lib/builders/EventHandler';
 import { QuaverGuild } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { getLocaleString } from '#src/lib/locales';
@@ -130,7 +130,7 @@ export class InteractionHandler {
     ): void {
         const type = this.getInteractionType(interaction);
         const friendlyType = `${type.charAt(0).toUpperCase()}${type.slice(1, -1)}`;
-        let prefix = '';
+        let prefix: string;
         if (interaction.isCommand() || interaction.isAutocomplete()) {
             prefix = `/${interaction.commandName}${
                 interaction.options.data.length > 0

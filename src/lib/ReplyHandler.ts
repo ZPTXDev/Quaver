@@ -20,6 +20,7 @@ import {
 import type { NonSpecialInteractions } from './interactions';
 import { logger } from './logger';
 import { buildMessageOptions } from './util';
+import { QuaverGuild } from './guild';
 
 type AdditionalBuilderOptions = {
     ephemeral?: boolean;
@@ -66,6 +67,10 @@ const EPHEMERAL_FLAGS = [
     MessageFlags.IsComponentsV2,
     MessageFlags.Ephemeral,
 ] as const;
+const SILENT_FLAGS = [
+    MessageFlags.IsComponentsV2,
+    MessageFlags.SuppressNotifications,
+] as const;
 
 /** Class for handling replies to interactions. */
 export class ReplyHandler {
@@ -107,6 +112,38 @@ export class ReplyHandler {
     }
 
     /**
+     * Defers the reply to the interaction.
+     * @param options - Optional defer options (ephemeral flag).
+     * @returns The interaction response.
+     */
+    async deferReply(options?: {
+        ephemeral?: boolean;
+    }): Promise<InteractionResponse | undefined> {
+        const ephemeral = options?.ephemeral ?? false;
+        const deferOptions: { flags?: MessageFlags[] } = {};
+
+        if (ephemeral) {
+            deferOptions.flags = EPHEMERAL_FLAGS as MessageFlags[];
+        } else {
+            // Apply silent messages flag for non-ephemeral defers
+            const guild = this.interaction.guild;
+            if (guild) {
+                const wrappedGuild = await QuaverGuild.wrap(guild);
+                const silentMessages =
+                    (await wrappedGuild.settings.get<boolean>('silentmessages')) ?? true;
+                if (silentMessages) {
+                    deferOptions.flags = SILENT_FLAGS as MessageFlags[];
+                }
+            }
+        }
+
+        return this.tryAction(
+            (): Promise<InteractionResponse<true>> =>
+                this.interaction.deferReply(deferOptions),
+        );
+    }
+
+    /**
      * Replies with a message.
      * @param inputData - The data to be used. Can be a string, ContainerBuilder, or an array of either.
      * @param options - Extra data, such as type or components.
@@ -141,7 +178,6 @@ export class ReplyHandler {
             files,
         }) as InteractionReplyOptions;
         replyMsgOpts.withResponse = withResponse;
-        replyMsgOpts.flags = BASE_FLAGS;
         replyMsgOpts.allowedMentions = { parse: [] };
 
         const isInitialReply =
@@ -153,7 +189,24 @@ export class ReplyHandler {
                 ephemeral ||
                 type === MessageOptionsBuilderType.Error ||
                 this.lacksChannelPermissions();
-            if (isEphemeral) replyMsgOpts.flags = EPHEMERAL_FLAGS;
+            if (isEphemeral) {
+                replyMsgOpts.flags = EPHEMERAL_FLAGS;
+            } else {
+                // Apply silent messages flag for non-ephemeral messages
+                const guild = this.interaction.guild;
+                if (guild) {
+                    const wrappedGuild = await QuaverGuild.wrap(guild);
+                    const silentMessages =
+                        (await wrappedGuild.settings.get<boolean>('silentmessages')) ?? true;
+                    if (silentMessages) {
+                        replyMsgOpts.flags = SILENT_FLAGS;
+                    } else {
+                        replyMsgOpts.flags = BASE_FLAGS;
+                    }
+                } else {
+                    replyMsgOpts.flags = BASE_FLAGS;
+                }
+            }
             return this.tryAction(
                 (): Promise<InteractionResponse<true>> =>
                     this.interaction.reply(replyMsgOpts),
@@ -182,11 +235,44 @@ export class ReplyHandler {
         if (force === ForceType.FollowUp) {
             if (ephemeral || type === MessageOptionsBuilderType.Error) {
                 replyMsgOpts.flags = EPHEMERAL_FLAGS;
+            } else {
+                // Apply silent messages flag for non-ephemeral follow-ups
+                const guild = this.interaction.guild;
+                if (guild) {
+                    const wrappedGuild = await QuaverGuild.wrap(guild);
+                    const silentMessages =
+                        (await wrappedGuild.settings.get<boolean>('silentmessages')) ?? true;
+                    if (silentMessages) {
+                        replyMsgOpts.flags = SILENT_FLAGS;
+                    } else {
+                        replyMsgOpts.flags = BASE_FLAGS;
+                    }
+                } else {
+                    replyMsgOpts.flags = BASE_FLAGS;
+                }
             }
             return this.tryAction(
                 (): Promise<Message<true>> =>
                     this.interaction.followUp(replyMsgOpts),
             );
+        }
+
+        // For editReply, we need to preserve the flags from defer
+        // Check if silent messages is enabled and use SILENT_FLAGS, otherwise BASE_FLAGS
+        if (!replyMsgOpts.flags) {
+            const guild = this.interaction.guild;
+            if (guild) {
+                const wrappedGuild = await QuaverGuild.wrap(guild);
+                const silentMessages =
+                    (await wrappedGuild.settings.get<boolean>('silentmessages')) ?? true;
+                if (silentMessages) {
+                    replyMsgOpts.flags = SILENT_FLAGS;
+                } else {
+                    replyMsgOpts.flags = BASE_FLAGS;
+                }
+            } else {
+                replyMsgOpts.flags = BASE_FLAGS;
+            }
         }
 
         return this.tryAction(

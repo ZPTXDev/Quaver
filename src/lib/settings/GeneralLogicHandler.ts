@@ -1,4 +1,4 @@
-import { ForceType, MessageOptionsBuilderType } from '#src/lib';
+import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { checkLocaleCompletion, Language } from '#src/lib/locales';
@@ -15,7 +15,8 @@ import {
     StringSelectMenuBuilder,
 } from 'discord.js';
 import { readdirSync } from 'node:fs';
-import { SettingsCategory, SettingsRenderer } from '.';
+import { SettingsRenderer } from './SettingsRenderer';
+import { SettingsCategory } from './types';
 
 export class GeneralLogicHandler {
     public static async handleButtonPress(
@@ -83,6 +84,19 @@ export class GeneralLogicHandler {
                             .setDefaultRoles(dj ? [dj] : [])
                             .setRequired(false),
                     ),
+                );
+                return;
+            }
+            case 'silentmessages': {
+                const currentValue =
+                    (await guild.settings.get<boolean>('silentmessages')) ?? true;
+                await guild.settings.set('silentmessages', !currentValue);
+                await interaction.replyHandler.reply(
+                    await SettingsRenderer.renderSubMenu(
+                        guild,
+                        SettingsCategory.General,
+                    ),
+                    { force: ForceType.Update },
                 );
                 return;
             }

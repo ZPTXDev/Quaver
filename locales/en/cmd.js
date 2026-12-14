@@ -1,6 +1,9 @@
 export default {
     '247': {
         DESCRIPTION: '24/7 Mode prevents Quaver from leaving.',
+        MISC: {
+            NOTE: '-# Quaver will use the current voice and text channel if it restarts.',
+        },
         OPTION: {
             ENABLED: 'Whether 24/7 Mode is enabled. If not specified, it will be toggled.',
         },
@@ -9,8 +12,15 @@ export default {
             ENABLED: '24/7 Mode has been **enabled**',
             QUEUE_CHANNEL_MISSING: 'The queue channel is missing. Try using </bind:%1>.',
         },
-        MISC: {
-            NOTE: '-# Quaver will use the current voice and text channel if it restarts.',
+    },
+    AUTOPLAY: {
+        DESCRIPTION: 'Auto-play automatically plays similar tracks when the queue ends.',
+        OPTION: {
+            ENABLED: 'Whether auto-play is enabled. If not specified, it will be toggled.',
+        },
+        RESPONSE: {
+            DISABLED: 'Auto-play has been **disabled**',
+            ENABLED: 'Auto-play has been **enabled**',
         },
     },
     BASSBOOST: {
@@ -34,11 +44,23 @@ export default {
         },
     },
     CLEAR: {
-        DESCRIPTION: 'Clear the queue.',
+        DESCRIPTION: 'Clear tracks from the queue.',
+        SUBCOMMAND: {
+            ALL: {
+                DESCRIPTION: 'Clear all tracks in the queue.',
+            },
+            MINE: {
+                DESCRIPTION: 'Clear only your tracks from the queue.',
+            },
+        },
         RESPONSE: {
             CONFIRMATION: 'Are you sure you want to clear the queue?',
+            CONFIRMATION_ALL: 'Are you sure you want to clear **all tracks** in the queue?',
+            CONFIRMATION_MINE: 'Are you sure you want to clear **your tracks** in the queue?',
+            NO_USER_TRACKS: 'You have no tracks in the queue to clear.',
             QUEUE_EMPTY: 'There are no tracks in the queue to clear.',
             SUCCESS: 'The queue has been cleared.',
+            SUCCESS_MINE: 'Your tracks have been cleared from the queue.',
         },
     },
     DISCONNECT: {
@@ -49,18 +71,40 @@ export default {
             SUCCESS: 'Disconnected from the voice channel.',
         },
     },
+    EXPORTQUEUE: {
+        DESCRIPTION: 'Export the queue to a file.',
+        RESPONSE: {
+            QUEUE_EMPTY: 'There is nothing in the queue to export.',
+            SUCCESS: 'Exported **%1** track(s) from the queue.',
+        },
+    },
+    IMPORTQUEUE: {
+        DESCRIPTION: 'Import a queue from a file.',
+        OPTION: {
+            FILE: 'The queue file to import (exported from /exportqueue).',
+        },
+        RESPONSE: {
+            FILE_TOO_LARGE: 'The file is too large. Maximum size is 10 MB.',
+            INVALID_FILE: 'The file you provided is not a valid queue export.',
+            INVALID_FORMAT: 'The file format is invalid or corrupted.',
+            LOAD_FAILED: 'Failed to load tracks from the queue file. Please try again later.',
+            NO_VALID_TRACKS: 'No valid tracks were found in the file.',
+            SUCCESS: 'Imported **%1** track(s) to the queue.',
+            TOO_MANY_TRACKS: 'The queue contains too many tracks. Maximum is 1000 tracks.',
+        },
+    },
     INFO: {
         DESCRIPTION: 'Show information about Quaver.',
-        RESPONSE: {
-            MENTION: 'Hi! Quaver uses [Slash Commands](https://support-apps.discord.com/hc/en-us/articles/26501837786775-Slash-Commands-FAQ).\nFor more information about Quaver, use </info:%1>.\nTo play a track, try </play:%2> or </search:%3>.\nTo configure Quaver, use </settings:%4>.',
-            SUCCESS: 'Simple-to-use music bot with features such as bass boost, nightcore, seek, search, and more.\nMade with ❤️ by **ZPTX**.\nRunning version `%1`.',
-        },
         MISC: {
             INVITE: 'Invite',
             SOURCE_CODE: 'Source Code',
             SPONSOR_US: 'Sponsor Us',
             SUPPORT_SERVER: 'Support Server',
             TRANSLATE_FOR_US: 'Translate for Us',
+        },
+        RESPONSE: {
+            MENTION: 'Hi! Quaver uses [Slash Commands](https://support-apps.discord.com/hc/en-us/articles/26501837786775-Slash-Commands-FAQ).\nFor more information about Quaver, use </info:%1>.\nTo play a track, try </play:%2> or </search:%3>.\nTo configure Quaver, use </settings:%4>.',
+            SUCCESS: 'Simple-to-use music bot with features such as bass boost, nightcore, seek, search, and more.\nMade with ❤️ by **ZPTX**.\nRunning version `%1`.',
         },
     },
     LOOP: {
@@ -70,8 +114,8 @@ export default {
                 DESCRIPTION: 'The looping mode.',
                 OPTION: {
                     DISABLED: 'Disabled',
-                    TRACK: 'Track',
                     QUEUE: 'Queue',
+                    TRACK: 'Track',
                 },
             },
         },
@@ -81,6 +125,12 @@ export default {
     },
     LYRICS: {
         DESCRIPTION: 'Look up lyrics.',
+        MISC: {
+            JAPANESE_INACCURATE: '-# Romanizing kanji might result in slight inaccuracies.',
+            ROMANIZE_FROM_CHINESE: 'Romanize from Chinese',
+            ROMANIZE_FROM_JAPANESE: 'Romanize from Japanese',
+            ROMANIZE_FROM_KOREAN: 'Romanize from Korean',
+        },
         OPTION: {
             QUERY: 'Search query. If not specified, uses the currently playing track.',
         },
@@ -88,12 +138,6 @@ export default {
             NO_QUERY: 'No search query was specified.',
             NO_RESULTS: 'Your search yielded no results.',
             ROMANIZATION_FAILED: 'An internal error occurred. Please try again later.',
-        },
-        MISC: {
-            JAPANESE_INACCURATE: '-# Romanizing kanji might result in slight inaccuracies.',
-            ROMANIZE_FROM_CHINESE: 'Romanize from Chinese',
-            ROMANIZE_FROM_JAPANESE: 'Romanize from Japanese',
-            ROMANIZE_FROM_KOREAN: 'Romanize from Korean',
         },
     },
     MOVE: {
@@ -132,11 +176,11 @@ export default {
     },
     PING: {
         DESCRIPTION: 'Show Quaver\'s latency and uptime.',
-        RESPONSE: {
-            SUCCESS: 'Pong! Heartbeat: %1',
-        },
         MISC: {
             UPTIME: '-# Uptime: %1',
+        },
+        RESPONSE: {
+            SUCCESS: 'Pong! Heartbeat: %1',
         },
     },
     PLAY: {
@@ -153,15 +197,25 @@ export default {
     PLAYING: {
         DESCRIPTION: 'Show what\'s currently playing.',
     },
+    PREVIOUS: {
+        DESCRIPTION: 'Go back to the previous track.',
+        RESPONSE: {
+            ERROR: {
+                AD_PLAYING: 'You cannot go to the previous track during ad breaks.',
+            },
+            NO_PREVIOUS_TRACKS: 'There are no previous tracks to go back to.',
+            SUCCESS: 'Now playing **%1**',
+        },
+    },
     QUEUE: {
         DESCRIPTION: 'Show the queue.',
-        RESPONSE: {
-            OUT_OF_RANGE: 'Your input was invalid.',
-            QUEUE_EMPTY: 'There is nothing coming up.',
-        },
         MISC: {
             MODAL_TITLE: 'Go to page',
             PAGE: 'Page',
+        },
+        RESPONSE: {
+            OUT_OF_RANGE: 'Your input was invalid.',
+            QUEUE_EMPTY: 'There is nothing coming up.',
         },
     },
     REMOVE: {
@@ -190,15 +244,15 @@ export default {
     },
     SEARCH: {
         DESCRIPTION: 'Search for a track.',
+        MISC: {
+            PICK: 'Pick track(s)',
+        },
         OPTION: {
             QUERY: 'Your search query.',
         },
         RESPONSE: {
             LOAD_FAILED: 'An internal error prevented the track(s) from loading. Please try again later.',
             NO_RESULTS: 'Your search yielded no results.',
-        },
-        MISC: {
-            PICK: 'Pick track(s)',
         },
     },
     SEEK: {
@@ -228,6 +282,8 @@ export default {
             DISABLED: 'disabled',
             ENABLED: 'enabled',
             EVENT: {
+                AUTOPLAY_START: 'Auto-play started (**%2**)',
+                AUTOPLAY_STOP: 'Auto-play stopped (**%2**)',
                 BASSBOOST: '**%1** **%2** bass boost mode',
                 BIND: '**%1** bound the text channel to <#%2>',
                 DISCONNECT: '**%1** disconnected the player',
@@ -235,6 +291,7 @@ export default {
                 NIGHTCORE: '**%1** **%2** nightcore mode',
                 PAUSE: '**%1** paused the player',
                 PLAY: 'Started playing **%2**',
+                PREVIOUS: '**%1** went back to **%2**',
                 QUEUE_ADD: '**%1** added **%2**',
                 QUEUE_CLEAR: '**%1** cleared the queue',
                 QUEUE_FINISH: 'Queue finished',
@@ -248,6 +305,7 @@ export default {
                 SMARTQUEUE: '**%1** **%2** Smart Queue',
                 STAY: '**%1** **%2** 24/7 Mode',
                 STOP: '**%1** stopped the player',
+                UNMUTE: '**%1** unmuted the player',
                 VOLUME: '**%1** set the volume to **%2%**',
             },
         },
@@ -259,7 +317,7 @@ export default {
         DESCRIPTION: 'Change Quaver\'s settings in this server.',
         MISC: {
             CONTENT: {
-                DESCRIPTION: 'Manage the core identity and permission levels for Quaver on this server.',
+                DESCRIPTION: 'Customize how information and lyrics are presented in your text channels.',
                 NAME: 'Content & Display',
                 SETTINGS: {
                     AUTOLYRICS: {
@@ -282,10 +340,18 @@ export default {
                             SIMPLE: 'Simple',
                         },
                     },
+                    SHOWARTIST: {
+                        DESCRIPTION: 'Whether to show the artist name on all messages.',
+                        NAME: 'Show Artist Name',
+                    },
+                    SHOWSOURCELABELS: {
+                        DESCRIPTION: 'Whether to show track sources on /playing, /play, /search, and /queue commands.',
+                        NAME: 'Show Source Labels',
+                    },
                 },
             },
             GENERAL: {
-                DESCRIPTION: 'Customize how information and lyrics are presented in your text channels.',
+                DESCRIPTION: 'Manage the core identity and permission levels for Quaver on this server.',
                 NAME: 'General & Access',
                 SETTINGS: {
                     DJ: {
@@ -300,9 +366,13 @@ export default {
                         DESCRIPTION: '**Quaver Premium** unlocks **Ad-Free Listening**, **Auto Lyrics**, **Smart Queue**, and **24/7 Mode**.',
                         NAME: 'Quaver Premium',
                         STATE: {
+                            ACTIVE_LIFETIME_MESSAGE: 'This server has lifetime **Quaver Premium**.\nThank you for your support!',
                             ACTIVE_MESSAGE: 'This server has **Quaver Premium** until **<t:%1:f>**.\nThank you for your support!',
-                            ACTIVE_LIFETIME_MESSAGE: 'This server has lifetime **Quaver Premium**.\nThank you for your support!'
                         },
+                    },
+                    SILENTMESSAGES: {
+                        DESCRIPTION: 'Send messages without triggering push notifications for server members.',
+                        NAME: 'Send silent messages',
                     },
                 },
             },
@@ -315,13 +385,17 @@ export default {
                 DESCRIPTION: 'Configure how Quaver handles music sources and queueing behavior.',
                 NAME: 'Playback & Logic',
                 SETTINGS: {
+                    AUTOPLAY: {
+                        DESCRIPTION: 'Automatically play similar tracks when the queue ends.',
+                        NAME: 'Auto-play',
+                    },
                     NOTIFYIN247: {
                         DESCRIPTION: 'Whether to send "Now playing" messages in 24/7 Mode.',
-                        NAME: 'Notify in 24/7 Mode',
+                        NAME: '24/7 Mode - "Now playing" messages',
                     },
                     PAUSEALONE247: {
                         DESCRIPTION: 'Whether to pause playback when alone in voice channel in 24/7 Mode.',
-                        NAME: 'Pause alone in 24/7 Mode',
+                        NAME: '24/7 Mode - Pause when alone',
                     },
                     SMARTQUEUE: {
                         DESCRIPTION: 'Sorts the queue to alternate between requesters.',
@@ -351,15 +425,15 @@ export default {
             ERROR: {
                 AD_PLAYING: 'You cannot skip ad breaks.',
             },
-            VOTED: {
-                STATE_UNCHANGED: 'You have already voted to skip this track.',
-                SUCCESS: 'Voted to skip %1 `[%2 / %3]`',
-            },
             SUCCESS: {
                 DEFAULT: 'Skipped **%1**',
                 FORCED: 'Skipped **%1** by force',
                 MANAGER: 'Skipped **%1** by manager bypass',
                 VOTED: 'Skipped **%1** by voting',
+            },
+            VOTED: {
+                STATE_UNCHANGED: 'You have already voted to skip this track.',
+                SUCCESS: 'Voted to skip %1 `[%2 / %3]`',
             },
         },
     },
@@ -385,10 +459,10 @@ export default {
     STOP: {
         DESCRIPTION: 'Stop the current track and clear the queue.',
         RESPONSE: {
+            CONFIRMATION: 'Are you sure you want to stop the current track and clear the queue?',
             ERROR: {
                 AD_PLAYING: 'You cannot stop during ad breaks.',
             },
-            CONFIRMATION: 'Are you sure you want to stop the current track and clear the queue?',
             SUCCESS: 'Stopped the current track and cleared the queue.',
         },
     },

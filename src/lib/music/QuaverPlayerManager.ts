@@ -3,17 +3,30 @@ import type { Guild } from 'discord.js';
 import {
     type FetchOptions,
     type Identifiable,
-    NodePlayerManager,
-} from 'lavaclient';
-import { type QuaverNode, QuaverPlayer, type QuaverPlayerJSON } from '.';
+    LavalinkPlayerManager,
+} from './lavalink';
+import type { QuaverNode } from './QuaverNode';
+import {
+    QUAVER_EFFECTS,
+    QuaverPlayer,
+    type QuaverPlayerJSON,
+} from './QuaverPlayer';
 
 export class QuaverPlayerManager<
     TNode extends QuaverNode = QuaverNode,
-> extends NodePlayerManager<TNode> {
+> extends LavalinkPlayerManager<TNode> {
     cache: Map<string, QuaverPlayer<TNode>> = new Map();
 
     resolve(guild: Identifiable): QuaverPlayer<TNode> | undefined {
         return super.resolve(guild) as QuaverPlayer<TNode> | undefined;
+    }
+
+    /**
+     * Get the node ID for a guild (returns null for single-node setup)
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    getNodeIdForGuild(_guildId: string): string | null {
+        return null;
     }
 
     create(guild: Guild): QuaverPlayer<TNode> {
@@ -39,9 +52,32 @@ export class QuaverPlayerManager<
         const player = this.create(guild);
         const channel = await guild.channels.fetch(data.textChannelId);
         player.queue.channel = channel as QuaverChannels;
+
+        this.restoreQueueState(player, data);
+        this.restoreMemoryState(player, data);
+        player.sessionLogs = data.sessionLogs ? [...data.sessionLogs] : [];
+
+        await this.restoreEffectsAndPlayback(player, data, resumed);
+
+        if (player.memory.shuffle || player.memory.alternate) {
+            player.recomputeQueue();
+        }
+        return player;
+    }
+
+    /**
+     * Restores queue state from JSON data
+     */
+    private restoreQueueState(player: QuaverPlayer<TNode>, data: QuaverPlayerJSON): void {
         player.queue.current = data.queue.current ?? null;
         player.queue.tracks = [...data.queue.tracks];
         player.queue.setLoop(data.loop);
+    }
+
+    /**
+     * Restores memory state from JSON data
+     */
+    private restoreMemoryState(player: QuaverPlayer<TNode>, data: QuaverPlayerJSON): void {
         player.memory.shuffle = data.memory.shuffle;
         player.memory.alternate = data.memory.alternate;
         player.memory.originalQueue = data.memory.originalQueue
@@ -57,11 +93,31 @@ export class QuaverPlayerManager<
                   users: [...data.memory.skip.users],
               }
             : undefined;
-        player.sessionLogs = data.sessionLogs ? [...data.sessionLogs] : [];
+        player.memory.adPlaytimeMs = data.memory.adPlaytimeMs ?? 0;
+        player.memory.preAdPlaytimeMs = data.memory.preAdPlaytimeMs;
+        player.memory.isAdPlaying = data.memory.isAdPlaying ?? false;
+        player.memory.savedFilters = data.memory.savedFilters;
+        player.memory.trackStartTime = data.memory.trackStartTime;
+        // Don't restore currentNowPlayingMessageId to prevent interaction with stale messages
+        player.memory.currentNowPlayingMessageId = undefined;
+    }
+
+    /**
+     * Restores effects and playback state from JSON data
+     */
+    private async restoreEffectsAndPlayback(
+        player: QuaverPlayer<TNode>,
+        data: QuaverPlayerJSON,
+        resumed: boolean,
+    ): Promise<void> {
         if (resumed) {
             await player.fetch();
             player.memory.bassboost = data.effects.bassboost;
             player.memory.nightcore = data.effects.nightcore;
+            player.effects.sync([
+                ...(data.effects.bassboost ? [QUAVER_EFFECTS.bassboost] : []),
+                ...(data.effects.nightcore ? [QUAVER_EFFECTS.nightcore] : []),
+            ]);
         } else {
             if (data.effects.bassboost !== player.memory.bassboost) {
                 await player.setBassboost(data.effects.bassboost);
@@ -74,10 +130,6 @@ export class QuaverPlayerManager<
                 await player.setPause(true);
             }
         }
-        if (player.memory.shuffle || player.memory.alternate) {
-            player.recomputeQueue();
-        }
-        return player;
     }
 
     fetch(cache?: boolean): Promise<QuaverPlayer<TNode>[]>;
