@@ -138,5 +138,14 @@
     "enabled": false,
     "urls": [],
     "intervalMinutes": 60
+  },
+  "multiInstance": {
+    "enabled": false,
+    "role": "main",
+    "id": "main",
+    "secret": "Type a secure random string here",
+    "mainUrl": "http://localhost:3000",
+    "namespace": "/multi-instance",
+    "requestTimeoutMs": 15000
   }
 }

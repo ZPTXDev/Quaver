@@ -195,6 +195,10 @@ export class PlaybackLogicHandler {
                     }
                 }
                 await guild.settings.set('smartqueue', !smartQueue);
+                interaction.client?.multiInstanceService?.broadcastSmartQueueUpdate(
+                    guild.id,
+                    !smartQueue,
+                );
                 const player = await guild.getPlayer();
                 if (player && player.memory.alternate === smartQueue) {
                     await player.setAlternate(!smartQueue, interaction.user);

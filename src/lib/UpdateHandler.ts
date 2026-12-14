@@ -323,8 +323,13 @@ export class UpdateHandler {
                 if (settings.sessionRecovery?.enabled) {
                     states.savedAt = Date.now();
                     states.lavalinkSessionId = this.client.music.ws.session?.id;
+                    const statesFile =
+                        settings.multiInstance?.enabled &&
+                        settings.multiInstance.role === 'secondary'
+                            ? `states-${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`
+                            : 'states.json';
                     await writeFile(
-                        'states.json',
+                        statesFile,
                         JSON.stringify(states, null, 4),
                     );
                 }
@@ -339,7 +344,12 @@ export class UpdateHandler {
                 !['exit', 'update', 'SIGINT', 'SIGTERM'].includes(eventType) &&
                 err
             ) {
-                logger.info('Logging additional output to error.log.');
+                const errorLogFile =
+                    settings.multiInstance?.enabled &&
+                    settings.multiInstance.role === 'secondary'
+                        ? `error-${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.log`
+                        : 'error.log';
+                logger.info(`Logging additional output to ${errorLogFile}.`);
                 try {
                     const timestamp = new Date().toISOString();
                     const errorDetails = err instanceof Error
@@ -359,11 +369,11 @@ export class UpdateHandler {
                         '--- End of Error Log ---',
                     ].join('\n');
 
-                    await writeFile('error.log', errorLog);
-                    logger.info('Error details written to error.log');
+                    await writeFile(errorLogFile, errorLog);
+                    logger.info(`Error details written to ${errorLogFile}`);
                 } catch (e) {
                     logger.error(
-                        'Encountered error while writing to error.log.',
+                        `Encountered error while writing to ${errorLogFile}.`,
                     );
                     if (e instanceof Error) {
                         logger.error(`${e.message}\n${e.stack}`);

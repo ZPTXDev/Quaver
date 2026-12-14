@@ -4,7 +4,21 @@ import { settings } from '#src/lib/util';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 
 export class PlayerStateManager {
-    private readonly filePath = 'states.json';
+    private readonly filePath: string;
+
+    constructor(filePath?: string) {
+        if (filePath) {
+            this.filePath = filePath;
+        } else if (
+            settings.multiInstance?.enabled &&
+            settings.multiInstance.role === 'secondary'
+        ) {
+            const safeId = settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+            this.filePath = `states-${safeId}.json`;
+        } else {
+            this.filePath = 'states.json';
+        }
+    }
 
     async read(): Promise<PlayerStatesRecord> {
         try {

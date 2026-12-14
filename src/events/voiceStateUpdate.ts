@@ -362,6 +362,12 @@ export default new EventHandler()
         const oldChannelId = oldState.channelId;
         const newChannelId = newState.channelId;
         const isSameChannel = oldChannelId === newChannelId;
+        if (isOldQuaverStateUpdate && !isSameChannel) {
+            oldClient.multiInstanceWorker?.reportVoiceState(
+                oldState.guild.id,
+                newChannelId,
+            );
+        }
         const isNewSuppress = newState.suppress;
         const hasEnforcedStateUpdates =
             oldState.serverMute !== newState.serverMute ||

@@ -314,6 +314,53 @@ export const SettingsSchema = z.object({
             intervalMinutes: z.number().int().min(1).default(60),
         })
         .optional(),
+    multiInstance: z
+        .object({
+            enabled: z.boolean().default(false),
+            role: z.enum(['main', 'secondary']).default('main'),
+            id: z.string().min(1, 'Instance ID must not be empty').default('main'),
+            secret: z.string().optional(),
+            mainUrl: z.url().optional(),
+            namespace: z
+                .string()
+                .startsWith('/', 'Namespace must start with /')
+                .default('/multi-instance'),
+            requestTimeoutMs: z.number().int().positive().default(15000),
+        })
+        .optional(),
+}).superRefine((data, ctx): void => {
+    const mi = data.multiInstance;
+    if (!mi?.enabled) return;
+    if (!mi.secret || mi.secret.trim().length < 32) {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['multiInstance', 'secret'],
+            message: 'Multi-instance secret must be at least 32 characters',
+        });
+    } else if (mi.secret.trim() === 'Type a secure random string here') {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['multiInstance', 'secret'],
+            message:
+                'You must replace the default multi-instance secret placeholder with a secure random string.',
+        });
+    }
+    if (mi.role === 'main' && !data.features.web.enabled) {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['features', 'web', 'enabled'],
+            message:
+                'Web integration must be enabled when running as a multi-instance main coordinator.',
+        });
+    }
+    if (mi.role === 'secondary' && !mi.mainUrl) {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['multiInstance', 'mainUrl'],
+            message:
+                'mainUrl is required when running as a multi-instance secondary worker.',
+        });
+    }
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;

@@ -195,6 +195,21 @@ export default {
                 await stateManager.save(states);
             }
         }
+        const isSecondary = Boolean(
+            settings.multiInstance?.enabled &&
+                settings.multiInstance.role === 'secondary',
+        );
+        if (isSecondary) {
+            for (const [guildId, snapshot] of Object.entries(states)) {
+                if (!snapshot || typeof snapshot !== 'object') continue;
+                const discordGuild = client.guilds.cache.get(guildId);
+                if (!discordGuild) continue;
+                const guild = await QuaverGuild.wrap(discordGuild);
+                await restorePlayer(guild, snapshot, !!event?.resumed);
+            }
+            await stateManager.delete();
+            return;
+        }
         for await (const [
             guildId,
             guildData,

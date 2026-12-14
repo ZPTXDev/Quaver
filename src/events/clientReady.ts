@@ -109,6 +109,14 @@ export default new EventHandler()
             }
         }
         (client as QuaverClient).music.connect({ userId: client.user.id });
+        const isSecondary = Boolean(
+            settings.multiInstance?.enabled &&
+                settings.multiInstance.role === 'secondary',
+        );
+        if (isSecondary) {
+            (client as QuaverClient).multiInstanceWorker?.connect();
+            return;
+        }
         await client.application.commands.fetch();
         startup.sweepService = new PremiumSweepService();
         startup.sweepService.start();

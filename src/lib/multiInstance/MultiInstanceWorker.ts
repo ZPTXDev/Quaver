@@ -1,0 +1,300 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
+import { logger } from '#src/lib/logger';
+import { settings } from '#src/lib/util/settings';
+import type { GuildBasedChannel, GuildMember, Snowflake, User } from 'discord.js';
+import { io as createClientSocket, type Socket } from 'socket.io-client';
+import { canBotConnectToChannel } from './permissions';
+import { createRemoteInteraction } from './RemoteInteraction';
+import type {
+    DataProxyRequest,
+    DataProxyResponse,
+    DispatchAck,
+    InstanceGuildUpdate,
+    InstanceRegistration,
+    InstanceRegistrationAck,
+    InstanceVoiceUpdate,
+    InteractionActionRequest,
+    InteractionActionResponse,
+    PermissionCheckRequest,
+    PermissionCheckResponse,
+    SerializedInteraction,
+    SmartQueueSyncPayload,
+    WebBroadcastPayload,
+} from './types';
+
+export interface MultiInstanceWorkerConfig {
+    id: string;
+    secret: string;
+    mainUrl: string;
+    namespace: string;
+    requestTimeoutMs: number;
+}
+
+export class MultiInstanceWorker {
+    private readonly client: QuaverClient;
+    private readonly config: MultiInstanceWorkerConfig;
+    private socket: Socket | null = null;
+    private connected = false;
+
+    constructor(
+        client: QuaverClient,
+        config?: Partial<MultiInstanceWorkerConfig>,
+    ) {
+        this.client = client;
+        const mi = settings.multiInstance;
+        this.config = {
+            id: config?.id ?? mi?.id ?? 'secondary',
+            secret: config?.secret ?? mi?.secret ?? '',
+            mainUrl: config?.mainUrl ?? mi?.mainUrl ?? 'http://localhost:3000',
+            namespace: config?.namespace ?? mi?.namespace ?? '/multi-instance',
+            requestTimeoutMs:
+                config?.requestTimeoutMs ?? mi?.requestTimeoutMs ?? 15000,
+        };
+    }
+
+    public get isConnected(): boolean {
+        return this.connected;
+    }
+
+    public get instanceId(): string {
+        return this.config.id;
+    }
+
+    public connect(): void {
+        if (this.socket) return;
+        const base = this.config.mainUrl.replace(/\/+$/, '');
+        const url = `${base}${this.config.namespace}`;
+        const socket = createClientSocket(url, {
+            auth: {
+                secret: this.config.secret,
+                instanceId: this.config.id,
+            },
+            reconnection: true,
+            reconnectionDelay: 2000,
+            reconnectionDelayMax: 15000,
+        });
+        this.socket = socket;
+
+        socket.on('connect', (): void => {
+            this.connected = true;
+            logger.info({
+                message: `Connected to main instance at ${url} as '${this.config.id}'.`,
+                label: 'MultiInstance',
+            });
+            this.sendRegistration();
+        });
+
+        socket.on('disconnect', (reason): void => {
+            this.connected = false;
+            logger.warn({
+                message: `Disconnected from main instance (${reason}).`,
+                label: 'MultiInstance',
+            });
+        });
+
+        socket.on('connect_error', (err): void => {
+            logger.error({
+                message: `Connection error to main instance: ${err.message}`,
+                label: 'MultiInstance',
+            });
+        });
+
+        socket.on(
+            'interaction:dispatch',
+            async (
+                serialized: SerializedInteraction,
+                ack?: (res: DispatchAck) => void,
+            ): Promise<void> => {
+                const res = await this.handleDispatchedInteraction(serialized);
+                ack?.(res);
+            },
+        );
+
+        socket.on(
+            'permissions:check',
+            (
+                req: PermissionCheckRequest,
+                ack?: (res: PermissionCheckResponse) => void,
+            ): void => {
+                const canConnect = this.checkLocalPermissions(req);
+                ack?.({ canConnect });
+            },
+        );
+
+        socket.on(
+            'settings:smartQueue',
+            (payload: SmartQueueSyncPayload): void => {
+                const player = this.client.music?.players.cache.get(
+                    payload.guildId,
+                );
+                if (player) {
+                    player.setAlternate(payload.enabled);
+                }
+            },
+        );
+    }
+
+    public sendRegistration(): void {
+        if (!this.socket || !this.client.user) return;
+        const voiceChannels: Record<Snowflake, Snowflake> = {};
+        for (const [guildId, guild] of this.client.guilds.cache) {
+            const playerChannel =
+                this.client.music?.players.cache.get(guildId)?.voice.channelId;
+            const channelId = playerChannel ?? guild.members.me?.voice.channelId;
+            if (channelId) {
+                voiceChannels[guildId] = channelId;
+            }
+        }
+        const payload: InstanceRegistration = {
+            instanceId: this.config.id,
+            botUserId: this.client.user.id,
+            botTag: this.client.user.tag,
+            guildIds: [...this.client.guilds.cache.keys()],
+            voiceChannels,
+        };
+        this.socket.emit(
+            'instance:register',
+            payload,
+            (ack?: InstanceRegistrationAck): void => {
+                if (!ack?.ok) {
+                    logger.error({
+                        message: `Failed to register secondary '${this.config.id}': ${ack?.error ?? 'Unknown error'}`,
+                        label: 'MultiInstance',
+                    });
+                }
+            },
+        );
+    }
+
+    public reportVoiceState(
+        guildId: Snowflake,
+        channelId: Snowflake | null,
+    ): void {
+        if (!this.socket || !this.connected) return;
+        const payload: InstanceVoiceUpdate = { guildId, channelId };
+        this.socket.emit('instance:voiceUpdate', payload);
+    }
+
+    public reportGuildChange(guildId: Snowflake, joined: boolean): void {
+        if (!this.socket || !this.connected) return;
+        const payload: InstanceGuildUpdate = { guildId, joined };
+        this.socket.emit('instance:guildUpdate', payload);
+    }
+
+    public forwardWebUpdate(
+        guildId: Snowflake,
+        event: string,
+        args: unknown[],
+    ): void {
+        if (!this.socket || !this.connected) return;
+        const payload: WebBroadcastPayload = { guildId, event, args };
+        this.socket.emit('web:broadcast', payload);
+    }
+
+    public sendInteractionAction(
+        request: InteractionActionRequest,
+    ): Promise<InteractionActionResponse> {
+        return this.emitWithTimeout<InteractionActionResponse>(
+            'interaction:action',
+            request,
+            { ok: false, error: 'Main instance request timed out' },
+        );
+    }
+
+    public sendDataProxyRequest(
+        request: DataProxyRequest,
+    ): Promise<DataProxyResponse> {
+        return this.emitWithTimeout<DataProxyResponse>(
+            'data:request',
+            request,
+            { ok: false, error: 'Main instance data request timed out' },
+        );
+    }
+
+    private emitWithTimeout<T>(
+        event: string,
+        payload: unknown,
+        timeoutFallback: T,
+    ): Promise<T> {
+        const socket = this.socket;
+        if (!socket || !this.connected) {
+            return Promise.resolve(timeoutFallback);
+        }
+        return new Promise<T>((resolve): void => {
+            const timer = setTimeout(
+                (): void => resolve(timeoutFallback),
+                this.config.requestTimeoutMs,
+            );
+            socket.emit(event, payload, (res?: T): void => {
+                clearTimeout(timer);
+                resolve(res ?? timeoutFallback);
+            });
+        });
+    }
+
+    private checkLocalPermissions(req: PermissionCheckRequest): boolean {
+        const botUserId = this.client.user?.id;
+        if (!botUserId) return false;
+        const guild = this.client.guilds.cache.get(req.guildId);
+        const channel = guild?.channels.cache.get(req.channelId);
+        return canBotConnectToChannel(channel, botUserId);
+    }
+
+    private async handleDispatchedInteraction(
+        serialized: SerializedInteraction,
+    ): Promise<DispatchAck> {
+        try {
+            const guild = serialized.guildId
+                ? (this.client.guilds.cache.get(serialized.guildId) ??
+                  (await this.client.guilds.fetch(serialized.guildId)))
+                : null;
+            const channel =
+                guild && serialized.channelId
+                    ? ((guild.channels.cache.get(serialized.channelId) ??
+                          (await guild.channels.fetch(
+                              serialized.channelId,
+                          ))) as GuildBasedChannel | null)
+                    : null;
+            let member: GuildMember | null = null;
+            if (guild) {
+                member =
+                    guild.members.cache.get(serialized.userId) ??
+                    (await guild.members
+                        .fetch(serialized.userId)
+                        .catch((): null => null));
+            }
+            const user: User =
+                member?.user ??
+                this.client.users.cache.get(serialized.userId) ??
+                (await this.client.users.fetch(serialized.userId));
+
+            const remoteInteraction = createRemoteInteraction(serialized, {
+                client: this.client,
+                guild,
+                channel,
+                member,
+                user,
+                sendAction: (req): Promise<InteractionActionResponse> =>
+                    this.sendInteractionAction(req),
+            });
+
+            await this.client.interactionHandler.handle(remoteInteraction);
+            return { ok: true };
+        } catch (error) {
+            const message =
+                error instanceof Error ? error.message : String(error);
+            logger.error({
+                message: `Failed handling dispatched interaction ${serialized.id}: ${message}`,
+                label: 'MultiInstance',
+            });
+            return { ok: false, error: message };
+        }
+    }
+
+    public disconnect(): void {
+        if (!this.socket) return;
+        this.socket.disconnect();
+        this.socket = null;
+        this.connected = false;
+    }
+}

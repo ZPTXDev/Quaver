@@ -1,0 +1,779 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
+import { data } from '#src/lib/data';
+import type { AllInteractions, QuaverInteraction } from '#src/lib/interactions';
+import { logger } from '#src/lib/logger';
+import { settings } from '#src/lib/util/settings';
+import {
+    type Guild,
+    GuildMember,
+    InteractionCallbackResponse,
+    Message,
+    type Snowflake,
+} from 'discord.js';
+import { timingSafeEqual } from 'node:crypto';
+import type { Namespace, Server, Socket } from 'socket.io';
+import { canBotConnectToChannel } from './permissions';
+import {
+    deserializeMessagePayload,
+    serializeInteraction,
+} from './serialization';
+import type {
+    DataProxyRequest,
+    DataProxyResponse,
+    DispatchAck,
+    InstanceGuildUpdate,
+    InstanceRegistration,
+    InstanceRegistrationAck,
+    InstanceStatusInfo,
+    InstanceVoiceUpdate,
+    InteractionActionRequest,
+    InteractionActionResponse,
+    PermissionCheckRequest,
+    PermissionCheckResponse,
+    RoutingDecision,
+    SmartQueueSyncPayload,
+    WebBroadcastPayload,
+} from './types';
+
+export interface MultiInstanceServiceConfig {
+    id: string;
+    secret: string;
+    namespace: string;
+    requestTimeoutMs: number;
+}
+
+interface RegisteredInstance {
+    instanceId: string;
+    botUserId: Snowflake;
+    botTag: string;
+    socket: Socket;
+    guildIds: Set<Snowflake>;
+    voiceChannels: Map<Snowflake, Snowflake>;
+}
+
+interface PendingAllocation {
+    instanceId: string;
+    guildId: Snowflake;
+    voiceChannelId: Snowflake;
+    expiresAt: number;
+}
+
+interface ActiveInteractionEntry {
+    interaction: QuaverInteraction<AllInteractions>;
+    instanceId: string;
+    messages: Map<Snowflake, Message>;
+    expiresAt: number;
+}
+
+interface MessageOwnerEntry {
+    instanceId: string;
+    expiresAt: number;
+}
+
+const LOCAL_ONLY_COMMANDS = new Set(['ping', 'info', 'settings', 'autoplay']);
+const LOCAL_ONLY_COMPONENTS = new Set(['settings', 'lyrics']);
+const LOCAL_ONLY_AUTOCOMPLETES = new Set(['play', 'search']);
+const SESSION_CREATING_COMMANDS = new Set(['play', 'importqueue', 'search']);
+
+const INTERACTION_TTL_MS = 15 * 60 * 1000;
+const MESSAGE_OWNER_TTL_MS = 60 * 60 * 1000;
+const ALLOCATION_TTL_MS = 30 * 1000;
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+
+function timingSafeSecretEquals(provided: unknown, expected: string): boolean {
+    if (typeof provided !== 'string' || !expected) return false;
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) return false;
+    return timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function extractMessageFromResult(result: unknown): Message | null {
+    if (result instanceof InteractionCallbackResponse) {
+        return result.resource?.message ?? null;
+    }
+    if (result instanceof Message) {
+        return result;
+    }
+    if (result && typeof result === 'object' && 'id' in result) {
+        return result as Message;
+    }
+    return null;
+}
+
+export class MultiInstanceService {
+    private readonly io: Server;
+    private readonly client: QuaverClient;
+    private readonly config: MultiInstanceServiceConfig;
+    private readonly namespace: Namespace;
+    private readonly instances = new Map<string, RegisteredInstance>();
+    private readonly pendingAllocations = new Map<string, PendingAllocation>();
+    private readonly activeInteractions = new Map<
+        Snowflake,
+        ActiveInteractionEntry
+    >();
+    private readonly messageOwners = new Map<Snowflake, MessageOwnerEntry>();
+    private readonly cleanupTimer: NodeJS.Timeout;
+
+    constructor(
+        io: Server,
+        client: QuaverClient,
+        config?: Partial<MultiInstanceServiceConfig>,
+    ) {
+        this.io = io;
+        this.client = client;
+        const mi = settings.multiInstance;
+        this.config = {
+            id: config?.id ?? mi?.id ?? 'main',
+            secret: config?.secret ?? mi?.secret ?? '',
+            namespace: config?.namespace ?? mi?.namespace ?? '/multi-instance',
+            requestTimeoutMs:
+                config?.requestTimeoutMs ?? mi?.requestTimeoutMs ?? 15000,
+        };
+        this.namespace = this.io.of(this.config.namespace);
+        this.setupNamespace();
+        this.cleanupTimer = setInterval((): void => {
+            this.pruneExpiredEntries();
+        }, CLEANUP_INTERVAL_MS);
+        this.cleanupTimer.unref?.();
+    }
+
+    private setupNamespace(): void {
+        this.namespace.use((socket, next): void => {
+            const auth = socket.handshake.auth as { secret?: unknown } | undefined;
+            if (!timingSafeSecretEquals(auth?.secret, this.config.secret)) {
+                logger.warn({
+                    message: `Rejected unauthorized multi-instance connection from ${socket.handshake.address}`,
+                    label: 'MultiInstance',
+                });
+                next(new Error('Unauthorized'));
+                return;
+            }
+            next();
+        });
+
+        this.namespace.on('connection', (socket): void => {
+            this.attachSocketListeners(socket);
+        });
+    }
+
+    private attachSocketListeners(socket: Socket): void {
+        let registeredId: string | null = null;
+
+        socket.on(
+            'instance:register',
+            (
+                payload: InstanceRegistration,
+                ack?: (res: InstanceRegistrationAck) => void,
+            ): void => {
+                const res = this.handleRegister(socket, payload);
+                if (res.ok) registeredId = payload.instanceId;
+                ack?.(res);
+            },
+        );
+
+        socket.on('instance:voiceUpdate', (payload: InstanceVoiceUpdate): void => {
+            if (!registeredId) return;
+            this.handleVoiceUpdate(registeredId, payload);
+        });
+
+        socket.on('instance:guildUpdate', (payload: InstanceGuildUpdate): void => {
+            if (!registeredId) return;
+            this.handleGuildUpdate(registeredId, payload);
+        });
+
+        socket.on(
+            'interaction:action',
+            async (
+                req: InteractionActionRequest,
+                ack?: (res: InteractionActionResponse) => void,
+            ): Promise<void> => {
+                const res = await this.handleInteractionAction(
+                    registeredId,
+                    req,
+                );
+                ack?.(res);
+            },
+        );
+
+        socket.on(
+            'data:request',
+            async (
+                req: DataProxyRequest,
+                ack?: (res: DataProxyResponse) => void,
+            ): Promise<void> => {
+                const res = await this.handleDataRequest(req);
+                ack?.(res);
+            },
+        );
+
+        socket.on('web:broadcast', (payload: WebBroadcastPayload): void => {
+            this.handleWebBroadcast(payload);
+        });
+
+        socket.on('disconnect', (): void => {
+            if (!registeredId) return;
+            const current = this.instances.get(registeredId);
+            if (current && current.socket.id === socket.id) {
+                this.instances.delete(registeredId);
+                this.clearAllocationsForInstance(registeredId);
+                logger.warn({
+                    message: `Secondary instance '${registeredId}' (${current.botTag}) disconnected.`,
+                    label: 'MultiInstance',
+                });
+            }
+        });
+    }
+
+    private handleRegister(
+        socket: Socket,
+        payload: InstanceRegistration,
+    ): InstanceRegistrationAck {
+        if (!payload?.instanceId || !payload.botUserId) {
+            return { ok: false, error: 'Missing instanceId or botUserId' };
+        }
+        if (payload.instanceId === this.config.id) {
+            return {
+                ok: false,
+                error: `Instance ID '${payload.instanceId}' conflicts with main instance`,
+            };
+        }
+        const existing = this.instances.get(payload.instanceId);
+        if (existing && existing.socket.id !== socket.id) {
+            existing.socket.disconnect(true);
+        }
+        const voiceChannels = new Map<Snowflake, Snowflake>(
+            Object.entries(payload.voiceChannels ?? {}),
+        );
+        this.instances.set(payload.instanceId, {
+            instanceId: payload.instanceId,
+            botUserId: payload.botUserId,
+            botTag: payload.botTag,
+            socket,
+            guildIds: new Set(payload.guildIds ?? []),
+            voiceChannels,
+        });
+        logger.info({
+            message: `Registered secondary instance '${payload.instanceId}' (${payload.botTag}, ${payload.guildIds.length} guild(s)).`,
+            label: 'MultiInstance',
+        });
+        return { ok: true };
+    }
+
+    private handleVoiceUpdate(
+        instanceId: string,
+        payload: InstanceVoiceUpdate,
+    ): void {
+        const entry = this.instances.get(instanceId);
+        if (!entry) return;
+        if (payload.channelId) {
+            entry.voiceChannels.set(payload.guildId, payload.channelId);
+        } else {
+            entry.voiceChannels.delete(payload.guildId);
+        }
+        this.releaseAllocation(instanceId, payload.guildId);
+    }
+
+    private handleGuildUpdate(
+        instanceId: string,
+        payload: InstanceGuildUpdate,
+    ): void {
+        const entry = this.instances.get(instanceId);
+        if (!entry) return;
+        if (payload.joined) {
+            entry.guildIds.add(payload.guildId);
+        } else {
+            entry.guildIds.delete(payload.guildId);
+            entry.voiceChannels.delete(payload.guildId);
+            this.releaseAllocation(instanceId, payload.guildId);
+        }
+    }
+
+    private async handleDataRequest(
+        req: DataProxyRequest,
+    ): Promise<DataProxyResponse> {
+        try {
+            if (req.op === 'get') {
+                const value = await data.guild.get(req.key, req.item);
+                return { ok: true, value };
+            }
+            if (req.op === 'set' && req.value !== undefined) {
+                const value = await data.guild.set(req.key, req.item, req.value);
+                return { ok: true, value };
+            }
+            if (req.op === 'unset') {
+                const value = await data.guild.unset(req.key, req.item);
+                return { ok: true, value };
+            }
+            return { ok: false, error: 'Invalid data proxy operation' };
+        } catch (error) {
+            return {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+
+    private handleWebBroadcast(payload: WebBroadcastPayload): void {
+        if (!settings.features.web.enabled) return;
+        if (this.client.music?.players.cache.has(payload.guildId)) return;
+        this.io.to(`guild:${payload.guildId}`).emit(payload.event, ...payload.args);
+    }
+
+    private async handleInteractionAction(
+        instanceId: string | null,
+        req: InteractionActionRequest,
+    ): Promise<InteractionActionResponse> {
+        const entry = this.activeInteractions.get(req.interactionId);
+        if (!entry) {
+            return { ok: false, error: 'Interaction not found or expired' };
+        }
+        if (instanceId && entry.instanceId !== instanceId) {
+            return { ok: false, error: 'Instance does not own this interaction' };
+        }
+        try {
+            const result = await this.invokeInteractionAction(entry, req);
+            const msg = extractMessageFromResult(result);
+            if (msg?.id) {
+                entry.messages.set(msg.id, msg);
+                this.recordMessageOwner(msg.id, entry.instanceId);
+            }
+            const inter = entry.interaction as unknown as {
+                replied?: boolean;
+                deferred?: boolean;
+            };
+            return {
+                ok: true,
+                replied: Boolean(inter.replied),
+                deferred: Boolean(inter.deferred),
+                messageId: msg?.id,
+                channelId: msg?.channelId ?? entry.interaction.channelId ?? undefined,
+                guildId: msg?.guildId ?? entry.interaction.guildId,
+            };
+        } catch (error) {
+            return {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+
+    private async invokeInteractionAction(
+        entry: ActiveInteractionEntry,
+        req: InteractionActionRequest,
+    ): Promise<unknown> {
+        const interaction = entry.interaction as unknown as Record<
+            string,
+            (...args: unknown[]) => Promise<unknown>
+        >;
+        if (req.action === 'editMessage') {
+            return this.invokeEditMessage(entry, req);
+        }
+        if (req.action === 'showModal') {
+            return interaction.showModal(req.modal);
+        }
+        if (req.action === 'respond') {
+            return interaction.respond(req.choices ?? []);
+        }
+        if (req.action === 'deleteReply' || req.action === 'fetchReply') {
+            return interaction[req.action]();
+        }
+        const deserialized = deserializeMessagePayload(req.payload);
+        return interaction[req.action](deserialized);
+    }
+
+    private async invokeEditMessage(
+        entry: ActiveInteractionEntry,
+        req: InteractionActionRequest,
+    ): Promise<unknown> {
+        const deserialized = deserializeMessagePayload(req.payload);
+        const msg = req.messageId ? entry.messages.get(req.messageId) : undefined;
+        if (msg && typeof msg.edit === 'function') {
+            return msg.edit(deserialized);
+        }
+        const interaction = entry.interaction as unknown as {
+            editReply?: (opts: Record<string, unknown>) => Promise<unknown>;
+        };
+        if (typeof interaction.editReply === 'function') {
+            return interaction.editReply(deserialized);
+        }
+        throw new Error('Target message cannot be edited');
+    }
+
+    private getMainVoiceChannelId(guildId: Snowflake): Snowflake | null {
+        const player = this.client.music?.players.cache.get(guildId);
+        if (player?.voice.channelId) return player.voice.channelId;
+        const guild = this.client.guilds.cache.get(guildId);
+        return guild?.members.me?.voice.channelId ?? null;
+    }
+
+    private isMainOccupiedInGuild(guildId: Snowflake): boolean {
+        if (this.client.music?.players.cache.has(guildId)) return true;
+        if (this.getMainVoiceChannelId(guildId)) return true;
+        return this.hasPendingAllocationForInstance(this.config.id, guildId);
+    }
+
+    private hasPendingAllocationForInstance(
+        instanceId: string,
+        guildId: Snowflake,
+    ): boolean {
+        const now = Date.now();
+        for (const [key, alloc] of this.pendingAllocations) {
+            if (alloc.expiresAt <= now) {
+                this.pendingAllocations.delete(key);
+                continue;
+            }
+            if (alloc.instanceId === instanceId && alloc.guildId === guildId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private findInstanceInVoiceChannel(
+        guildId: Snowflake,
+        voiceChannelId: Snowflake,
+    ): string | null {
+        if (this.getMainVoiceChannelId(guildId) === voiceChannelId) {
+            return this.config.id;
+        }
+        for (const entry of this.instances.values()) {
+            if (entry.voiceChannels.get(guildId) === voiceChannelId) {
+                return entry.instanceId;
+            }
+        }
+        const now = Date.now();
+        for (const [key, alloc] of this.pendingAllocations) {
+            if (alloc.expiresAt <= now) {
+                this.pendingAllocations.delete(key);
+                continue;
+            }
+            if (
+                alloc.guildId === guildId &&
+                alloc.voiceChannelId === voiceChannelId
+            ) {
+                return alloc.instanceId;
+            }
+        }
+        return null;
+    }
+
+    private async canInstanceConnect(
+        entry: RegisteredInstance,
+        guild: Guild,
+        voiceChannelId: Snowflake,
+    ): Promise<boolean> {
+        const channel = guild.channels.cache.get(voiceChannelId);
+        if (channel && guild.members.cache.has(entry.botUserId)) {
+            return canBotConnectToChannel(channel, entry.botUserId);
+        }
+        return this.requestPermissionCheck(entry.socket, {
+            guildId: guild.id,
+            channelId: voiceChannelId,
+        });
+    }
+
+    private requestPermissionCheck(
+        socket: Socket,
+        req: PermissionCheckRequest,
+    ): Promise<boolean> {
+        return new Promise<boolean>((resolve): void => {
+            const timeout = setTimeout((): void => resolve(false), 3000);
+            socket.emit(
+                'permissions:check',
+                req,
+                (res?: PermissionCheckResponse): void => {
+                    clearTimeout(timeout);
+                    resolve(Boolean(res?.canConnect));
+                },
+            );
+        });
+    }
+
+    private async findFreeInstanceForVoiceChannel(
+        guild: Guild,
+        voiceChannelId: Snowflake,
+    ): Promise<string | null> {
+        const channel = guild.channels.cache.get(voiceChannelId);
+        const mainUserId = this.client.user?.id;
+        if (
+            mainUserId &&
+            !this.isMainOccupiedInGuild(guild.id) &&
+            canBotConnectToChannel(channel, mainUserId)
+        ) {
+            return this.config.id;
+        }
+
+        const candidates = [...this.instances.values()]
+            .filter(
+                (entry): boolean =>
+                    entry.guildIds.has(guild.id) &&
+                    !entry.voiceChannels.has(guild.id) &&
+                    !this.hasPendingAllocationForInstance(
+                        entry.instanceId,
+                        guild.id,
+                    ),
+            )
+            .sort((a, b): number => {
+                const diff = a.voiceChannels.size - b.voiceChannels.size;
+                return diff !== 0
+                    ? diff
+                    : a.instanceId.localeCompare(b.instanceId);
+            });
+
+        for (const candidate of candidates) {
+            const canConnect = await this.canInstanceConnect(
+                candidate,
+                guild,
+                voiceChannelId,
+            );
+            if (canConnect) {
+                this.reserveAllocation(
+                    candidate.instanceId,
+                    guild.id,
+                    voiceChannelId,
+                );
+                return candidate.instanceId;
+            }
+        }
+
+        return null;
+    }
+
+    private reserveAllocation(
+        instanceId: string,
+        guildId: Snowflake,
+        voiceChannelId: Snowflake,
+    ): void {
+        this.pendingAllocations.set(`${instanceId}:${guildId}`, {
+            instanceId,
+            guildId,
+            voiceChannelId,
+            expiresAt: Date.now() + ALLOCATION_TTL_MS,
+        });
+    }
+
+    private releaseAllocation(instanceId: string, guildId: Snowflake): void {
+        this.pendingAllocations.delete(`${instanceId}:${guildId}`);
+    }
+
+    private clearAllocationsForInstance(instanceId: string): void {
+        for (const [key, alloc] of this.pendingAllocations) {
+            if (alloc.instanceId === instanceId) {
+                this.pendingAllocations.delete(key);
+            }
+        }
+    }
+
+    private isLocalOnlyInteraction(
+        interaction: QuaverInteraction<AllInteractions>,
+    ): boolean {
+        if (interaction.isChatInputCommand()) {
+            return LOCAL_ONLY_COMMANDS.has(interaction.commandName);
+        }
+        if (interaction.isAutocomplete()) {
+            return LOCAL_ONLY_AUTOCOMPLETES.has(interaction.commandName);
+        }
+        const prefix = interaction.customId.split(':')[0];
+        return LOCAL_ONLY_COMPONENTS.has(prefix);
+    }
+
+    private isSessionCreatingInteraction(
+        interaction: QuaverInteraction<AllInteractions>,
+    ): boolean {
+        if (interaction.isChatInputCommand()) {
+            return SESSION_CREATING_COMMANDS.has(interaction.commandName);
+        }
+        if (interaction.isButton()) {
+            return interaction.customId.startsWith('search:add');
+        }
+        return false;
+    }
+
+    private getMessageOwner(messageId: Snowflake): string | null {
+        const entry = this.messageOwners.get(messageId);
+        if (!entry) return null;
+        if (entry.expiresAt <= Date.now()) {
+            this.messageOwners.delete(messageId);
+            return null;
+        }
+        return entry.instanceId;
+    }
+
+    public recordMessageOwner(messageId: Snowflake, instanceId: string): void {
+        this.messageOwners.set(messageId, {
+            instanceId,
+            expiresAt: Date.now() + MESSAGE_OWNER_TTL_MS,
+        });
+    }
+
+    public async routeInteraction(
+        interaction: QuaverInteraction<AllInteractions>,
+    ): Promise<RoutingDecision> {
+        if (!interaction.guild || !interaction.guildId) {
+            return { kind: 'local' };
+        }
+        if (this.isLocalOnlyInteraction(interaction)) {
+            return { kind: 'local' };
+        }
+
+        if (
+            (interaction.isMessageComponent() ||
+                (interaction.isModalSubmit() && interaction.isFromMessage())) &&
+            interaction.message?.id
+        ) {
+            const owner = this.getMessageOwner(interaction.message.id);
+            if (owner && owner !== this.config.id && this.instances.has(owner)) {
+                return { kind: 'remote', instanceId: owner };
+            }
+            if (owner === this.config.id) {
+                return { kind: 'local' };
+            }
+        }
+
+        const userVoiceChannelId =
+            interaction.member instanceof GuildMember
+                ? interaction.member.voice.channelId
+                : null;
+
+        if (!userVoiceChannelId) {
+            return { kind: 'local' };
+        }
+
+        const existingOwner = this.findInstanceInVoiceChannel(
+            interaction.guildId,
+            userVoiceChannelId,
+        );
+        if (existingOwner) {
+            return existingOwner === this.config.id
+                ? { kind: 'local' }
+                : { kind: 'remote', instanceId: existingOwner };
+        }
+
+        if (!this.isSessionCreatingInteraction(interaction)) {
+            return { kind: 'local' };
+        }
+
+        const freeInstance = await this.findFreeInstanceForVoiceChannel(
+            interaction.guild,
+            userVoiceChannelId,
+        );
+        if (!freeInstance) {
+            return { kind: 'error', localeKey: 'CHECK.NO_FREE_INSTANCE' };
+        }
+        return freeInstance === this.config.id
+            ? { kind: 'local' }
+            : { kind: 'remote', instanceId: freeInstance };
+    }
+
+    public async dispatchInteraction(
+        instanceId: string,
+        interaction: QuaverInteraction<AllInteractions>,
+    ): Promise<boolean> {
+        const target = this.instances.get(instanceId);
+        if (!target) return false;
+
+        const serialized = serializeInteraction(interaction);
+        if (!serialized) return false;
+
+        const guildId = interaction.guildId;
+        this.activeInteractions.set(interaction.id, {
+            interaction,
+            instanceId,
+            messages: new Map(),
+            expiresAt: Date.now() + INTERACTION_TTL_MS,
+        });
+
+        try {
+            const ack = await new Promise<DispatchAck>((resolve): void => {
+                const timer = setTimeout((): void => {
+                    resolve({
+                        ok: false,
+                        error: `Timed out waiting for secondary '${instanceId}'`,
+                    });
+                }, this.config.requestTimeoutMs);
+
+                target.socket.emit(
+                    'interaction:dispatch',
+                    serialized,
+                    (res?: DispatchAck): void => {
+                        clearTimeout(timer);
+                        resolve(res ?? { ok: true });
+                    },
+                );
+            });
+
+            if (!ack.ok) {
+                logger.error({
+                    message: `Secondary '${instanceId}' failed to execute interaction ${interaction.id}: ${ack.error ?? 'Unknown error'}`,
+                    label: 'MultiInstance',
+                });
+            }
+            return ack.ok;
+        } finally {
+            if (guildId) {
+                this.releaseAllocation(instanceId, guildId);
+            }
+        }
+    }
+
+    public broadcastSmartQueueUpdate(
+        guildId: Snowflake,
+        enabled: boolean,
+    ): void {
+        const payload: SmartQueueSyncPayload = { guildId, enabled };
+        for (const entry of this.instances.values()) {
+            if (entry.guildIds.has(guildId)) {
+                entry.socket.emit('settings:smartQueue', payload);
+            }
+        }
+    }
+
+    public getStatusSummary(): InstanceStatusInfo[] {
+        const list: InstanceStatusInfo[] = [
+            {
+                instanceId: this.config.id,
+                role: 'main',
+                botUserId: this.client.user?.id ?? null,
+                botTag: this.client.user?.tag ?? 'uninitialized',
+                guildCount: this.client.guilds.cache.size,
+                activeSessions: this.client.music?.players.cache.size ?? 0,
+            },
+        ];
+        for (const entry of this.instances.values()) {
+            list.push({
+                instanceId: entry.instanceId,
+                role: 'secondary',
+                botUserId: entry.botUserId,
+                botTag: entry.botTag,
+                guildCount: entry.guildIds.size,
+                activeSessions: entry.voiceChannels.size,
+            });
+        }
+        return list;
+    }
+
+    private pruneExpiredEntries(): void {
+        const now = Date.now();
+        for (const [id, entry] of this.activeInteractions) {
+            if (entry.expiresAt <= now) this.activeInteractions.delete(id);
+        }
+        for (const [id, entry] of this.messageOwners) {
+            if (entry.expiresAt <= now) this.messageOwners.delete(id);
+        }
+        for (const [key, alloc] of this.pendingAllocations) {
+            if (alloc.expiresAt <= now) this.pendingAllocations.delete(key);
+        }
+    }
+
+    public destroy(): void {
+        clearInterval(this.cleanupTimer);
+        for (const entry of this.instances.values()) {
+            entry.socket.disconnect(true);
+        }
+        this.instances.clear();
+        this.pendingAllocations.clear();
+        this.activeInteractions.clear();
+        this.messageOwners.clear();
+    }
+}

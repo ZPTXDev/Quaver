@@ -51,6 +51,14 @@ export class QuaverGuild<S extends Uninitialized | Initialized> {
     }
 
     sendWebUpdate(event: string, ...args: unknown[]): void {
+        if (this.client.multiInstanceWorker) {
+            this.client.multiInstanceWorker.forwardWebUpdate(
+                this.guild.id,
+                event,
+                args,
+            );
+            return;
+        }
         if (!settings.features.web.enabled) return;
         this.client.io.to(`guild:${this.guild.id}`).emit(event, ...args);
     }

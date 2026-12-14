@@ -1,6 +1,6 @@
 import { EventHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
-import { buildMessageOptions } from '#src/lib/util';
+import { buildMessageOptions, settings } from '#src/lib/util';
 import {
     type MessageCreateOptions,
     MessageFlags,
@@ -10,6 +10,12 @@ import {
 export default new EventHandler()
     .setEvent('messageCreate')
     .setExecute(async function (message): Promise<void> {
+        if (
+            settings.multiInstance?.enabled &&
+            settings.multiInstance.role === 'secondary'
+        ) {
+            return;
+        }
         if (
             message.mentions.has(message.client.user.id, {
                 ignoreRoles: true,

@@ -65,8 +65,21 @@ export const logger = createLogger({
                 ),
             ),
         }),
-        new transports.File({ filename: 'logs/error.log', level: 'error' }),
-        new transports.File({ filename: 'logs/log.log' }),
+        new transports.File({
+            filename:
+                settings.multiInstance?.enabled &&
+                settings.multiInstance.role === 'secondary'
+                    ? `logs/${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-error.log`
+                    : 'logs/error.log',
+            level: 'error',
+        }),
+        new transports.File({
+            filename:
+                settings.multiInstance?.enabled &&
+                settings.multiInstance.role === 'secondary'
+                    ? `logs/${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-log.log`
+                    : 'logs/log.log',
+        }),
         ...(settings.grafanaLogging
             ? [
                   new LokiTransport({

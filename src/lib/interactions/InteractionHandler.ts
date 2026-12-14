@@ -156,6 +156,70 @@ export class InteractionHandler {
         );
     }
 
+    private async tryRouteMultiInstance(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+    ): Promise<boolean> {
+        const isRemote = Boolean(
+            (interaction as unknown as { __isRemote?: boolean }).__isRemote,
+        );
+        if (isRemote || !this.client.multiInstanceService) return false;
+
+        const decision =
+            await this.client.multiInstanceService.routeInteraction(
+                interaction,
+            );
+        if (decision.kind === 'local') return false;
+
+        if (decision.kind === 'remote') {
+            this.log(
+                interaction,
+                `Forwarding interaction to secondary instance '${decision.instanceId}'`,
+            );
+            const ok =
+                await this.client.multiInstanceService.dispatchInteraction(
+                    decision.instanceId,
+                    interaction,
+                );
+            if (!ok && !interaction.isAutocomplete()) {
+                await this.replyWithErrorLocale(
+                    interaction,
+                    guild,
+                    'DISCORD.GENERIC_ERROR',
+                );
+            }
+            return true;
+        }
+
+        this.log(
+            interaction,
+            `Multi-instance routing failed: ${decision.localeKey}`,
+        );
+        if (!interaction.isAutocomplete()) {
+            await this.replyWithErrorLocale(
+                interaction,
+                guild,
+                decision.localeKey,
+            );
+        }
+        return true;
+    }
+
+    private async replyWithErrorLocale(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+        localeKey: Parameters<typeof getLocaleString>[1],
+    ): Promise<void> {
+        if (interaction.isAutocomplete()) return;
+        interaction.replyHandler = new ReplyHandler(interaction);
+        await interaction.replyHandler.reply(
+            guild
+                ? guild.locale(localeKey)
+                : getLocaleString(settings.defaultLocaleCode, localeKey),
+            { type: MessageOptionsBuilderType.Error },
+        );
+    }
+
     async handle(
         interaction: QuaverInteraction<AllInteractions>,
     ): Promise<void> {
@@ -165,6 +229,9 @@ export class InteractionHandler {
         const guild = interaction.guild?.id
             ? await QuaverGuild.wrap(interaction.guild)
             : null;
+        if (await this.tryRouteMultiInstance(interaction, guild)) {
+            return;
+        }
         this.log(interaction, 'Processing interaction');
         const handlerMap = this.handlers[type];
         if (!handlerMap) {

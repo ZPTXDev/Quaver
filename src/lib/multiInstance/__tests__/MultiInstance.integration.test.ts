@@ -1,0 +1,596 @@
+import { ChatInputCommandHandler, ButtonHandler } from '#src/lib/builders';
+import { data } from '#src/lib/data';
+import { InteractionHandler } from '#src/lib/interactions/InteractionHandler';
+import { setLocales } from '#src/lib/locales';
+import {
+    ChannelType,
+    Collection,
+    GuildMember,
+    Message,
+    PermissionsBitField,
+} from 'discord.js';
+import { createServer, type Server as HttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Server as SocketIOServer } from 'socket.io';
+import { io as createClientSocket } from 'socket.io-client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { testSettings } from '../../../../vitest.setup';
+import { MultiInstanceService } from '../MultiInstanceService';
+import { MultiInstanceWorker } from '../MultiInstanceWorker';
+import { asDataHandler, RemoteDataHandler } from '../RemoteDataHandler';
+
+const SECRET = 'super-secret-multi-instance-token-1234567890';
+
+function makeVoiceChannel(
+    id: string,
+    permsByBot: Record<string, bigint[]>,
+): any {
+    return {
+        id,
+        type: ChannelType.GuildVoice,
+        isVoiceBased: () => true,
+        permissionsFor: (botId: string) =>
+            permsByBot[botId]
+                ? new PermissionsBitField(permsByBot[botId])
+                : null,
+    };
+}
+
+function makeMember(userId: string, voiceChannelId: string | null): GuildMember {
+    const member = Object.create(GuildMember.prototype);
+    Object.defineProperties(member, {
+        id: { value: userId, enumerable: true, configurable: true },
+        user: {
+            value: { id: userId, tag: `${userId}#0001` },
+            enumerable: true,
+            configurable: true,
+        },
+        voice: {
+            value: { channelId: voiceChannelId },
+            enumerable: true,
+            configurable: true,
+        },
+    });
+    return member as GuildMember;
+}
+
+function waitFor(
+    predicate: () => boolean,
+    timeoutMs = 5000,
+): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const start = Date.now();
+        const interval = setInterval(() => {
+            if (predicate()) {
+                clearInterval(interval);
+                resolve();
+            } else if (Date.now() - start > timeoutMs) {
+                clearInterval(interval);
+                reject(new Error('Timed out waiting for condition'));
+            }
+        }, 20);
+    });
+}
+
+describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integration', () => {
+    let httpServer: HttpServer;
+    let ioServer: SocketIOServer;
+    let baseUrl: string;
+    const services: MultiInstanceService[] = [];
+    const workers: MultiInstanceWorker[] = [];
+
+    beforeEach(async () => {
+        const col = new Collection<string, unknown>();
+        col.set('en', {
+            CHECK: {
+                NO_FREE_INSTANCE:
+                    'All Quaver instances in this server are currently busy or lack permission to join your voice channel.',
+            },
+            DISCORD: {
+                GENERIC_ERROR: 'Generic error',
+            },
+        });
+        setLocales(col);
+
+        const guildStore = new Map<string, unknown>();
+        data.guild = {
+            get: vi.fn(async (k: string, item: string) =>
+                guildStore.get(`${k}:${item}`),
+            ),
+            set: vi.fn(async (k: string, item: string, v: unknown) => {
+                guildStore.set(`${k}:${item}`, v);
+                return true;
+            }),
+            unset: vi.fn(async (k: string, item: string) =>
+                guildStore.delete(`${k}:${item}`),
+            ),
+        } as any;
+
+        httpServer = createServer();
+        ioServer = new SocketIOServer(httpServer);
+        await new Promise<void>((resolve) => {
+            httpServer.listen(0, '127.0.0.1', () => resolve());
+        });
+        const addr = httpServer.address() as AddressInfo;
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+    });
+
+    afterEach(async () => {
+        while (workers.length > 0) {
+            workers.pop()!.disconnect();
+        }
+        while (services.length > 0) {
+            services.pop()!.destroy();
+        }
+        await new Promise<void>((resolve) => ioServer.close(() => resolve()));
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        data.guild = null as any;
+    });
+
+    function createMockClient(opts: {
+        botId: string;
+        botTag: string;
+        guilds: Map<string, any>;
+        players?: Map<string, any>;
+    }): any {
+        const client: any = {
+            user: { id: opts.botId, tag: opts.botTag },
+            guilds: {
+                cache: opts.guilds,
+                fetch: vi.fn(async (id: string) => opts.guilds.get(id)),
+            },
+            users: {
+                cache: new Map(),
+                fetch: vi.fn(async (id: string) => ({ id, tag: `${id}#0001` })),
+            },
+            music: {
+                players: {
+                    cache: opts.players ?? new Map(),
+                    fetch: vi.fn(async (id: string) =>
+                        (opts.players ?? new Map()).get(id),
+                    ),
+                },
+            },
+        };
+        client.interactionHandler = new InteractionHandler(client);
+        return client;
+    }
+
+    it('rejects unauthorized sockets and routes sessions across main and multiple secondary instances per flowchart', async () => {
+        const fullVoicePerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
+        ];
+        const vc1 = makeVoiceChannel('vc-1', {
+            'bot-main': fullVoicePerms,
+            'bot-2': fullVoicePerms,
+            'bot-3': fullVoicePerms,
+        });
+        const vc2 = makeVoiceChannel('vc-2', {
+            'bot-main': fullVoicePerms,
+            'bot-2': [PermissionsBitField.Flags.ViewChannel],
+            'bot-3': fullVoicePerms,
+        });
+        const vc3 = makeVoiceChannel('vc-3', {
+            'bot-main': fullVoicePerms,
+            'bot-2': fullVoicePerms,
+            'bot-3': fullVoicePerms,
+        });
+
+        const mainGuildMembers = new Map<string, any>([
+            ['bot-main', { id: 'bot-main', voice: { channelId: null } }],
+            ['bot-2', { id: 'bot-2', voice: { channelId: null } }],
+            ['bot-3', { id: 'bot-3', voice: { channelId: null } }],
+        ]);
+        const mainGuild: any = {
+            id: 'g-1',
+            channels: {
+                cache: new Map([
+                    ['vc-1', vc1],
+                    ['vc-2', vc2],
+                    ['vc-3', vc3],
+                ]),
+            },
+            members: {
+                cache: mainGuildMembers,
+                me: mainGuildMembers.get('bot-main'),
+            },
+        };
+
+        const mainPlayers = new Map<string, any>();
+        const mainClient = createMockClient({
+            botId: 'bot-main',
+            botTag: 'QuaverMain#0001',
+            guilds: new Map([['g-1', mainGuild]]),
+            players: mainPlayers,
+        });
+        const service = new MultiInstanceService(ioServer, mainClient, {
+            id: 'main',
+            secret: SECRET,
+            namespace: '/multi-instance',
+        });
+        services.push(service);
+
+        const badSocket = createClientSocket(`${baseUrl}/multi-instance`, {
+            auth: { secret: 'wrong-secret' },
+            reconnection: false,
+        });
+        const authErr = await new Promise<Error>((resolve) => {
+            badSocket.on('connect_error', (err) => resolve(err));
+        });
+        expect(authErr.message).toContain('Unauthorized');
+        badSocket.disconnect();
+
+        const sec2Client = createMockClient({
+            botId: 'bot-2',
+            botTag: 'Quaver2#0002',
+            guilds: new Map([
+                [
+                    'g-1',
+                    {
+                        id: 'g-1',
+                        channels: { cache: mainGuild.channels.cache },
+                        members: {
+                            cache: new Map(),
+                            me: { voice: { channelId: null } },
+                        },
+                    },
+                ],
+            ]),
+        });
+        const sec3Client = createMockClient({
+            botId: 'bot-3',
+            botTag: 'Quaver3#0003',
+            guilds: new Map([
+                [
+                    'g-1',
+                    {
+                        id: 'g-1',
+                        channels: { cache: mainGuild.channels.cache },
+                        members: {
+                            cache: new Map(),
+                            me: { voice: { channelId: null } },
+                        },
+                    },
+                ],
+            ]),
+        });
+
+        const worker2 = new MultiInstanceWorker(sec2Client, {
+            id: 'instance-2',
+            secret: SECRET,
+            mainUrl: baseUrl,
+            namespace: '/multi-instance',
+        });
+        const worker3 = new MultiInstanceWorker(sec3Client, {
+            id: 'instance-3',
+            secret: SECRET,
+            mainUrl: baseUrl,
+            namespace: '/multi-instance',
+        });
+        workers.push(worker2, worker3);
+        worker2.connect();
+        worker3.connect();
+
+        await waitFor(() => service.getStatusSummary().length === 3);
+
+        const makeCmd = (
+            commandName: string,
+            voiceChannelId: string | null,
+        ): any => ({
+            id: `cmd-${Math.random()}`,
+            guild: mainGuild,
+            guildId: 'g-1',
+            channelId: 'tc-1',
+            commandName,
+            member: makeMember('u-1', voiceChannelId),
+            user: { id: 'u-1' },
+            isChatInputCommand: () => true,
+            isCommand: () => true,
+            isAutocomplete: () => false,
+            isMessageComponent: () => false,
+            isButton: () => false,
+            isModalSubmit: () => false,
+        });
+
+        expect(await service.routeInteraction(makeCmd('ping', 'vc-1'))).toEqual({
+            kind: 'local',
+        });
+
+        expect(await service.routeInteraction(makeCmd('play', 'vc-1'))).toEqual({
+            kind: 'local',
+        });
+
+        mainPlayers.set('g-1', { voice: { channelId: 'vc-1' } });
+        mainGuildMembers.get('bot-main').voice.channelId = 'vc-1';
+
+        expect(await service.routeInteraction(makeCmd('skip', 'vc-1'))).toEqual({
+            kind: 'local',
+        });
+
+        expect(await service.routeInteraction(makeCmd('play', 'vc-2'))).toEqual({
+            kind: 'remote',
+            instanceId: 'instance-3',
+        });
+
+        expect(await service.routeInteraction(makeCmd('play', 'vc-3'))).toEqual({
+            kind: 'remote',
+            instanceId: 'instance-2',
+        });
+
+        worker2.reportVoiceState('g-1', 'vc-3');
+        worker3.reportVoiceState('g-1', 'vc-2');
+        await waitFor(() => {
+            const summary = service.getStatusSummary();
+            return (
+                summary.find((s) => s.instanceId === 'instance-2')
+                    ?.activeSessions === 1 &&
+                summary.find((s) => s.instanceId === 'instance-3')
+                    ?.activeSessions === 1
+            );
+        });
+
+        expect(await service.routeInteraction(makeCmd('skip', 'vc-3'))).toEqual({
+            kind: 'remote',
+            instanceId: 'instance-2',
+        });
+        expect(await service.routeInteraction(makeCmd('queue', 'vc-2'))).toEqual(
+            {
+                kind: 'remote',
+                instanceId: 'instance-3',
+            },
+        );
+
+        const vc4 = makeVoiceChannel('vc-4', {
+            'bot-main': fullVoicePerms,
+            'bot-2': fullVoicePerms,
+            'bot-3': fullVoicePerms,
+        });
+        mainGuild.channels.cache.set('vc-4', vc4);
+        expect(await service.routeInteraction(makeCmd('play', 'vc-4'))).toEqual({
+            kind: 'error',
+            localeKey: 'CHECK.NO_FREE_INSTANCE',
+        });
+    });
+
+    it('dispatches commands & message-owned components end-to-end with ReplyHandler, RemoteDataHandler, smartQueue sync, and web broadcast', async () => {
+        testSettings.features.web.enabled = true;
+        const fullVoicePerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
+        ];
+        const vc2 = makeVoiceChannel('vc-2', {
+            'bot-main': fullVoicePerms,
+            'bot-2': fullVoicePerms,
+        });
+        const memberU1 = makeMember('u-1', 'vc-2');
+
+        const mainGuild: any = {
+            id: 'g-1',
+            channels: { cache: new Map([['vc-2', vc2]]) },
+            members: {
+                cache: new Map<string, any>([
+                    ['bot-main', { id: 'bot-main', voice: { channelId: 'vc-1' } }],
+                    ['bot-2', { id: 'bot-2', voice: { channelId: null } }],
+                    ['u-1', memberU1],
+                ]),
+                me: { id: 'bot-main', voice: { channelId: 'vc-1' } },
+            },
+        };
+
+        const mainPlayers = new Map<string, any>([
+            ['g-1', { voice: { channelId: 'vc-1' } }],
+        ]);
+        const mainClient = createMockClient({
+            botId: 'bot-main',
+            botTag: 'QuaverMain#0001',
+            guilds: new Map([['g-1', mainGuild]]),
+            players: mainPlayers,
+        });
+        const service = new MultiInstanceService(ioServer, mainClient, {
+            id: 'main',
+            secret: SECRET,
+            namespace: '/multi-instance',
+        });
+        mainClient.multiInstanceService = service;
+        services.push(service);
+
+        const setAlternate = vi.fn();
+        const sec2Players = new Map<string, any>([
+            ['g-1', { voice: { channelId: 'vc-2' }, setAlternate }],
+        ]);
+        const mockTextChannel = {
+            id: 'tc-1',
+            isThread: () => false,
+            permissionsFor: () =>
+                new PermissionsBitField([
+                    PermissionsBitField.Flags.ViewChannel,
+                    PermissionsBitField.Flags.SendMessages,
+                ]),
+        };
+        const sec2Guild: any = {
+            id: 'g-1',
+            channels: {
+                cache: new Map<string, any>([
+                    ['tc-1', mockTextChannel],
+                    ['vc-2', vc2],
+                ]),
+                fetch: vi.fn(async () => mockTextChannel),
+            },
+            members: {
+                cache: new Map([['u-1', memberU1]]),
+                fetch: vi.fn(async () => memberU1),
+                me: { id: 'bot-2', voice: { channelId: 'vc-2' } },
+            },
+        };
+        const sec2Client = createMockClient({
+            botId: 'bot-2',
+            botTag: 'Quaver2#0002',
+            guilds: new Map([['g-1', sec2Guild]]),
+            players: sec2Players,
+        });
+
+        const executedCommands: string[] = [];
+        const executedButtons: string[] = [];
+
+        const skipCmd = new ChatInputCommandHandler().setExecute(
+            async (interaction) => {
+                executedCommands.push(interaction.commandName);
+                await interaction.replyHandler.reply('Skipped on instance-2', {
+                    withResponse: true,
+                });
+            },
+        );
+        const cancelBtn = new ButtonHandler().setExecute(async (interaction) => {
+            executedButtons.push(interaction.customId);
+            await interaction.replyHandler.reply('Canceled on instance-2');
+        });
+        sec2Client.interactionHandler.handlers.chatInputCommands.set(
+            'skip',
+            skipCmd,
+        );
+        sec2Client.interactionHandler.handlers.buttons.set('cancel', cancelBtn);
+
+        const worker2 = new MultiInstanceWorker(sec2Client, {
+            id: 'instance-2',
+            secret: SECRET,
+            mainUrl: baseUrl,
+            namespace: '/multi-instance',
+        });
+        sec2Client.multiInstanceWorker = worker2;
+        workers.push(worker2);
+        worker2.connect();
+
+        await waitFor(() => service.getStatusSummary().length === 2);
+
+        const realReply = vi.fn(async () => {
+            const msg = Object.create(Message.prototype) as Record<
+                string,
+                unknown
+            >;
+            msg.id = 'msg-from-sec2';
+            msg.channelId = 'tc-1';
+            msg.guildId = 'g-1';
+            return msg as unknown as Message;
+        });
+        const realInteraction: any = {
+            id: 'inter-live-1',
+            token: 'tok-live-1',
+            applicationId: 'app-main',
+            client: mainClient,
+            guild: mainGuild,
+            guildId: 'g-1',
+            channelId: 'tc-1',
+            commandName: 'skip',
+            member: memberU1,
+            user: { id: 'u-1' },
+            locale: 'en-US',
+            guildLocale: 'en-US',
+            createdTimestamp: Date.now(),
+            replied: false,
+            deferred: false,
+            appPermissions: new PermissionsBitField([
+                PermissionsBitField.Flags.ViewChannel,
+                PermissionsBitField.Flags.SendMessages,
+            ]),
+            memberPermissions: new PermissionsBitField([]),
+            options: { data: [] },
+            reply: realReply,
+            isChatInputCommand: () => true,
+            isCommand: () => true,
+            isContextMenuCommand: () => false,
+            isMessageContextMenuCommand: () => false,
+            isUserContextMenuCommand: () => false,
+            isAutocomplete: () => false,
+            isButton: () => false,
+            isAnySelectMenu: () => false,
+            isChannelSelectMenu: () => false,
+            isMentionableSelectMenu: () => false,
+            isUserSelectMenu: () => false,
+            isStringSelectMenu: () => false,
+            isRoleSelectMenu: () => false,
+            isModalSubmit: () => false,
+            isMessageComponent: () => false,
+        };
+
+        await mainClient.interactionHandler.handle(realInteraction);
+        expect(executedCommands).toEqual(['skip']);
+        expect(realReply).toHaveBeenCalledTimes(1);
+
+        const cancelReply = vi.fn(async () => undefined);
+        const btnInteraction: any = {
+            id: 'inter-btn-1',
+            token: 'tok-btn-1',
+            applicationId: 'app-main',
+            client: mainClient,
+            guild: mainGuild,
+            guildId: 'g-1',
+            channelId: 'tc-1',
+            customId: 'cancel',
+            member: makeMember('u-1', null),
+            user: { id: 'u-1' },
+            message: {
+                id: 'msg-from-sec2',
+                channelId: 'tc-1',
+                guildId: 'g-1',
+                interactionMetadata: { user: { id: 'u-1' } },
+                components: [],
+            },
+            locale: 'en-US',
+            guildLocale: 'en-US',
+            createdTimestamp: Date.now(),
+            replied: false,
+            deferred: false,
+            appPermissions: new PermissionsBitField([
+                PermissionsBitField.Flags.ViewChannel,
+                PermissionsBitField.Flags.SendMessages,
+            ]),
+            memberPermissions: new PermissionsBitField([]),
+            reply: cancelReply,
+            isChatInputCommand: () => false,
+            isCommand: () => false,
+            isContextMenuCommand: () => false,
+            isMessageContextMenuCommand: () => false,
+            isUserContextMenuCommand: () => false,
+            isAutocomplete: () => false,
+            isButton: () => true,
+            isAnySelectMenu: () => false,
+            isChannelSelectMenu: () => false,
+            isMentionableSelectMenu: () => false,
+            isUserSelectMenu: () => false,
+            isStringSelectMenu: () => false,
+            isRoleSelectMenu: () => false,
+            isModalSubmit: () => false,
+            isMessageComponent: () => true,
+        };
+
+        await mainClient.interactionHandler.handle(btnInteraction);
+        expect(executedButtons).toEqual(['cancel']);
+        expect(cancelReply).toHaveBeenCalledTimes(1);
+
+        const remoteData = asDataHandler(
+            new RemoteDataHandler((req) => worker2.sendDataProxyRequest(req)),
+        );
+        expect(await remoteData.set('g-1', 'settings.locale', 'en')).toBe(true);
+        expect(await remoteData.get<string>('g-1', 'settings.locale')).toBe(
+            'en',
+        );
+        expect(await remoteData.unset('g-1', 'settings.locale')).toBe(true);
+
+        service.broadcastSmartQueueUpdate('g-1', true);
+        await waitFor(() => setAlternate.mock.calls.length === 1);
+        expect(setAlternate).toHaveBeenCalledWith(true);
+
+        mainPlayers.delete('g-1');
+        const emitSpy = vi.fn();
+        const toSpy = vi
+            .spyOn(ioServer, 'to')
+            .mockReturnValue({ emit: emitSpy } as any);
+        worker2.forwardWebUpdate('g-1', 'queueUpdate', [{ tracks: [] }]);
+        await waitFor(() => emitSpy.mock.calls.length === 1);
+        expect(toSpy).toHaveBeenCalledWith('guild:g-1');
+        expect(emitSpy).toHaveBeenCalledWith('queueUpdate', { tracks: [] });
+    });
+});
