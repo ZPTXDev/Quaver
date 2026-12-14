@@ -1,4 +1,4 @@
-import { ForceType, MessageOptionsBuilderType } from '#src/lib';
+import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import type { LocaleKey } from '#src/lib/locales';
@@ -14,7 +14,8 @@ import {
     type ModalSubmitInteraction,
     StringSelectMenuBuilder,
 } from 'discord.js';
-import { SettingsCategory, SettingsRenderer } from '.';
+import { SettingsRenderer } from './SettingsRenderer';
+import { SettingsCategory } from './types';
 
 export class PlaybackLogicHandler {
     public static async handleButtonPress(

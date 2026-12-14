@@ -1,4 +1,4 @@
-import { ForceType, MessageOptionsBuilderType } from '#src/lib';
+import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import { acceptableSources, getPremiumURL, settings } from '#src/lib/util';
@@ -10,7 +10,8 @@ import {
     ContainerBuilder,
     type Guild,
 } from 'discord.js';
-import { SettingsCategory, SettingsRenderer } from '.';
+import { SettingsRenderer } from './SettingsRenderer';
+import { SettingsCategory } from './types';
 
 export class ContentLogicHandler {
     public static async handleButtonPress(

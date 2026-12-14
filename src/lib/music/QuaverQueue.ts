@@ -1,12 +1,17 @@
 import type { QuaverPlayer } from './QuaverPlayer';
 import type { QuaverChannels, QuaverSong } from '#src/lib/util';
-import { TypedEmitter } from 'tiny-typed-emitter';
-import type { TrackEndReason } from 'lavalink-protocol';
-import type { Queue, Song } from '@lavaclient/plugin-queue';
-import { LoopType } from '@lavaclient/plugin-queue';
+import {
+    type EventArgs,
+    type Song,
+    type TrackEndReason,
+    TypedEventEmitter,
+} from './lavalink';
 
-// Re-export LoopType for use in other modules
-export { LoopType };
+export enum LoopType {
+    None = 0,
+    Queue = 1,
+    Song = 2,
+}
 
 export interface QueueLoop {
     type: LoopType;
@@ -29,7 +34,7 @@ export interface AddOptions {
 }
 
 export interface QueueOptions {
-    play: (queue: Queue, song: Song) => Promise<void>;
+    play: (queue: QuaverQueue, song: Song) => Promise<void>;
 }
 
 export interface QueueEvents {
@@ -38,7 +43,7 @@ export interface QueueEvents {
     finish: () => void;
 }
 
-// Event name mapping to avoid conflicts with lavaclient's native events
+// Event name mapping to avoid conflicts with LavalinkPlayer's native events
 const QUEUE_EVENT_MAP: Record<string, string> = {
     'trackStart': 'queueTrackStart',
     'trackEnd': 'queueTrackEnd',
@@ -49,7 +54,7 @@ const QUEUE_EVENT_MAP: Record<string, string> = {
  * Custom queue implementation with manual advancement control.
  * Based on @lavaclient/plugin-queue but adapted for Quaver's needs.
  */
-export class QuaverQueue extends TypedEmitter<QueueEvents> {
+export class QuaverQueue extends TypedEventEmitter<QueueEvents> {
     /** The player this queue belongs to */
     readonly player: QuaverPlayer;
 
@@ -59,8 +64,25 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
     /** Queued tracks */
     tracks: QuaverSong[] = [];
 
+    private _current: QuaverSong | null = null;
+    private _playbackAttempt = 0;
+
     /** Currently playing track */
-    current: QuaverSong | null = null;
+    get current(): QuaverSong | null {
+        return this._current;
+    }
+
+    set current(song: QuaverSong | null) {
+        this._current = song;
+        this._playbackAttempt++;
+        if (this.player?.memory) {
+            delete this.player.memory.recoveryAttempts;
+        }
+    }
+
+    get playbackAttempt(): number {
+        return this._playbackAttempt;
+    }
 
     /** Previously played tracks (for queue looping) */
     previous: QuaverSong[] = [];
@@ -77,6 +99,9 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
     /** Custom data storage */
     data: Record<string, unknown> = {};
 
+    /** Suppresses the next trackStart re-emission (used during node migration) */
+    suppressNextTrackStart = false;
+
     constructor(player: QuaverPlayer) {
         super();
         this.player = player;
@@ -90,6 +115,11 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         // Listen to Player events and re-emit them as Queue events
         // This ensures Node events are fired with the queue as the first argument
         player.on('trackStart', (): void => {
+            delete this.player.memory.recoveringTrack;
+            if (this.suppressNextTrackStart) {
+                this.suppressNextTrackStart = false;
+                return;
+            }
             if (!this.current) {
                 return;
             }
@@ -101,6 +131,18 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         });
 
         player.on('trackEnd', async (track, reason): Promise<void> => {
+            if (
+                reason !== 'replaced' &&
+                !(
+                    reason === 'loadFailed' &&
+                    this.player.memory.recoveringTrack?.attempt ===
+                        this._playbackAttempt &&
+                    this.player.memory.recoveringTrack?.encoded ===
+                        track?.encoded
+                )
+            ) {
+                this.suppressNextTrackStart = false;
+            }
             if (!track) {
                 return;
             }
@@ -122,15 +164,18 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
      */
     override emit<K extends keyof QueueEvents>(
         event: K,
-        ...args: Parameters<QueueEvents[K]>
+        ...args: EventArgs<QueueEvents[K]>
     ): boolean {
         const nodeEvent = QUEUE_EVENT_MAP[event] || event;
-        
+
         // Emit on the Manager with the queue as the first argument
         // This ensures handlers registered on client.music receive the events
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Cross-type event emission requires type assertion
-        this.player.client.music.emit(nodeEvent as any, this, ...args);
-        
+        (
+            this.player.client.music.emit as (
+                ...emitArgs: unknown[]
+            ) => boolean
+        )(nodeEvent, this, ...args);
+
         // Also emit on the queue itself
         return super.emit(event, ...args);
     }
@@ -181,49 +226,43 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
      * @returns True if a track was started, false if queue is empty
      */
     async next(force = false): Promise<boolean> {
+        this.suppressNextTrackStart = false;
         // Handle loop logic (skip for ad tracks and when not forced)
-        const isCurrentAd = this.current && this.player.isAdTrack(this.current);
-        
+        const isCurrentAd = Boolean(
+            this.current && this.player.isAdTrack(this.current),
+        );
+
         if (this.current && !isCurrentAd && !force) {
-            switch (this.loop.type) {
-                case LoopType.Song:
-                    // Track loop: replay the same track
-                    // Honor max loop count if set
-                    if (this.loop.max > 0 && this.loop.current >= this.loop.max) {
-                        // Max loops reached, stop looping
-                        this.loop.type = LoopType.None;
-                        this.loop.current = 0;
-                        break;
-                    }
-                    this.last = this.current;
-                    await this.player.play(this.current);
-                    return true;
-
-                case LoopType.Queue:
-                    // Queue loop: move current to previous
-                    this.previous.push(this.current);
-                    break;
-
-                case LoopType.None:
-                    // No loop: just move on
-                    break;
+            if (await this.tryReplayLoopingTrack()) {
+                return true;
             }
         }
 
         // If queue is empty but we have previous tracks (queue loop), restore them
         // Only restore if queue loop is still active
-        if (!this.tracks.length && this.previous.length && this.loop.type === LoopType.Queue) {
+        if (
+            !this.tracks.length &&
+            this.previous.length &&
+            this.loop.type === LoopType.Queue
+        ) {
             this.tracks = this.previous;
             this.previous = [];
         }
 
         // Get next track
-        const next = this.tracks.shift();
+        let next = this.tracks.shift();
         if (!next) {
-            // Queue is empty - reset current and emit finish event
-            this.current = null;
-            this.emit('finish');
-            return false;
+            const stopped = await this.stopActivePlaybackIfNeeded();
+            if (stopped.superseded) {
+                return Boolean(this._current);
+            }
+            next = stopped.nextTrack;
+            if (!next) {
+                // Queue is empty - reset current and emit finish event
+                this.current = null;
+                this.emit('finish');
+                return false;
+            }
         }
 
         // Update current and play
@@ -236,12 +275,62 @@ export class QuaverQueue extends TypedEmitter<QueueEvents> {
         return true;
     }
 
+    private async tryReplayLoopingTrack(): Promise<boolean> {
+        switch (this.loop.type) {
+            case LoopType.Song:
+                // Track loop: replay the same track; honor max loop count if set
+                if (this.loop.max > 0 && this.loop.current >= this.loop.max) {
+                    this.loop.type = LoopType.None;
+                    this.loop.current = 0;
+                    return false;
+                }
+                this._playbackAttempt++;
+                if (this.player?.memory) {
+                    delete this.player.memory.recoveryAttempts;
+                }
+                this.last = this.current;
+                await this.player.play(this.current);
+                return true;
+
+            case LoopType.Queue:
+                // Queue loop: move current to previous
+                this.previous.push(this.current);
+                return false;
+
+            case LoopType.None:
+                return false;
+        }
+    }
+
+    private async stopActivePlaybackIfNeeded(): Promise<{
+        superseded: boolean;
+        nextTrack?: QuaverSong;
+    }> {
+        if (!this.player.playing && this.player.track === null) {
+            return { superseded: false, nextTrack: undefined };
+        }
+        const attemptBeforeStop = this._playbackAttempt;
+        const currentBeforeStop = this._current;
+        await this.player.stop();
+        if (
+            this._playbackAttempt !== attemptBeforeStop ||
+            this._current !== currentBeforeStop
+        ) {
+            return { superseded: true };
+        }
+        return { superseded: false, nextTrack: this.tracks.shift() };
+    }
+
     /**
      * Skip the current track
      * This will trigger trackEnd which will call next()
      */
     async skip(): Promise<QuaverSong | null> {
         const skipped = this.current;
+        this._playbackAttempt++;
+        if (this.player?.memory) {
+            delete this.player.memory.recoveryAttempts;
+        }
         await this.player.stop();
         return skipped;
     }

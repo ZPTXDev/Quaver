@@ -4,6 +4,9 @@ import fg from 'fast-glob';
 const entries = await fg([
     'src/**/*.ts',
     '!src/**/*.d.ts',
+    '!src/**/__tests__/**',
+    '!src/**/*.test.ts',
+    '!src/**/*.spec.ts',
     '!src/locales/**',
     '!src/scripts/**',
 ]);

@@ -3,13 +3,18 @@ import type { Guild } from 'discord.js';
 import {
     type FetchOptions,
     type Identifiable,
-    NodePlayerManager,
-} from 'lavaclient';
-import { type QuaverNode, QuaverPlayer, type QuaverPlayerJSON } from '.';
+    LavalinkPlayerManager,
+} from './lavalink';
+import type { QuaverNode } from './QuaverNode';
+import {
+    QUAVER_EFFECTS,
+    QuaverPlayer,
+    type QuaverPlayerJSON,
+} from './QuaverPlayer';
 
 export class QuaverPlayerManager<
     TNode extends QuaverNode = QuaverNode,
-> extends NodePlayerManager<TNode> {
+> extends LavalinkPlayerManager<TNode> {
     cache: Map<string, QuaverPlayer<TNode>> = new Map();
 
     resolve(guild: Identifiable): QuaverPlayer<TNode> | undefined {
@@ -109,6 +114,10 @@ export class QuaverPlayerManager<
             await player.fetch();
             player.memory.bassboost = data.effects.bassboost;
             player.memory.nightcore = data.effects.nightcore;
+            player.effects.sync([
+                ...(data.effects.bassboost ? [QUAVER_EFFECTS.bassboost] : []),
+                ...(data.effects.nightcore ? [QUAVER_EFFECTS.nightcore] : []),
+            ]);
         } else {
             if (data.effects.bassboost !== player.memory.bassboost) {
                 await player.setBassboost(data.effects.bassboost);

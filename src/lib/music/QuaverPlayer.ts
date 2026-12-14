@@ -1,15 +1,14 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
 import {
     type MessageOptionsBuilderInputs,
     type MessageOptionsBuilderOptions,
     MessageOptionsBuilderType,
-    type QuaverClient,
-} from '#src/lib';
+} from '#src/lib/ReplyHandler';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
 import { updateHandler } from '#src/lib/state';
 import { buildMessageOptions, getTrackMarkdownLocaleString, type QuaverChannels, type QuaverSong, settings, } from '#src/lib/util';
-import type { PlayerEffect } from '@lavaclient/plugin-effects';
-import { QuaverQueue, type LoopType } from './QuaverQueue';
+import { LoopType, QuaverQueue } from './QuaverQueue';
 import { msToTime, msToTimeString } from '@zptxdev/zptx-lib';
 import {
     ChannelType,
@@ -20,8 +19,8 @@ import {
     PermissionsBitField,
     type Snowflake,
 } from 'discord.js';
-import { type Node, Player } from 'lavaclient';
-import { PlayerResponse } from '.';
+import { type LavalinkNode, LavalinkPlayer, type PlayerEffect } from './lavalink';
+import { PlayerResponse } from './types';
 
 export interface QuaverPlayerJSON {
     version: 1;
@@ -89,7 +88,9 @@ export interface QuaverPlayerJSON {
     }[];
 }
 
-const effects: Record<string, PlayerEffect> = {
+export const MAX_TRACK_RECOVERY_ATTEMPTS = 2;
+
+export const QUAVER_EFFECTS: Record<'bassboost' | 'nightcore', PlayerEffect> = {
     bassboost: {
         id: 'bassboost',
         filters: {
@@ -135,7 +136,9 @@ const effects: Record<string, PlayerEffect> = {
     },
 };
 
-export class QuaverPlayer<TNode extends Node = Node> extends Player<TNode> {
+export class QuaverPlayer<
+    TNode extends LavalinkNode = LavalinkNode,
+> extends LavalinkPlayer<TNode> {
     client: QuaverClient;
     guild: Guild;
     timeout: {
@@ -166,6 +169,19 @@ export class QuaverPlayer<TNode extends Node = Node> extends Player<TNode> {
         };
         // Track failure handling
         failureCount?: number;
+        userStopped?: boolean;
+        recoveringTrack?: {
+            token: symbol;
+            attempt: number;
+            id?: string;
+            encoded: string;
+        };
+        recoveryAttempts?: {
+            attempt: number;
+            id?: string;
+            encoded: string;
+            count: number;
+        };
         // Advertisement state
         adPlaytimeMs: number;
         preAdPlaytimeMs?: number;
@@ -484,13 +500,8 @@ export class QuaverPlayer<TNode extends Node = Node> extends Player<TNode> {
             actor,
             enabled ? 'ENABLED' : 'DISABLED',
         );
-        if (
-            enabled !==
-            !!this.effects.toJSON().find((e): boolean => e.id === 'bassboost')
-        ) {
-            await this.effects.toggle(effects.bassboost);
-        }
-        this.memory.bassboost = enabled;
+        await this.effects.set(QUAVER_EFFECTS.bassboost, enabled);
+        this.memory.bassboost = this.effects.has('bassboost');
         if (!suppressWebUpdate) {
             guild.sendWebUpdate('filterUpdate', {
                 bassboost: this.memory.bassboost,
@@ -631,10 +642,9 @@ export class QuaverPlayer<TNode extends Node = Node> extends Player<TNode> {
         const guild = await QuaverGuild.wrap(this.guild);
         this.queue.setLoop(type);
         let loopStr = 'DISABLED';
-        const typeStr = type?.toString().toLowerCase() ?? '';
-        if (typeStr === '1' || typeStr === 'song' || typeStr === 'track') {
+        if (type === LoopType.Song) {
             loopStr = 'TRACK';
-        } else if (typeStr === '2' || typeStr === 'queue') {
+        } else if (type === LoopType.Queue) {
             loopStr = 'QUEUE';
         }
         this.logSessionEvent('LOOP', actor, loopStr);
@@ -699,13 +709,8 @@ export class QuaverPlayer<TNode extends Node = Node> extends Player<TNode> {
             actor,
             enabled ? 'ENABLED' : 'DISABLED',
         );
-        if (
-            enabled !==
-            !!this.effects.toJSON().find((e): boolean => e.id === 'nightcore')
-        ) {
-            await this.effects.toggle(effects.nightcore);
-        }
-        this.memory.nightcore = enabled;
+        await this.effects.set(QUAVER_EFFECTS.nightcore, enabled);
+        this.memory.nightcore = this.effects.has('nightcore');
         if (!suppressWebUpdate) {
             guild.sendWebUpdate('filterUpdate', {
                 bassboost: this.memory.bassboost,

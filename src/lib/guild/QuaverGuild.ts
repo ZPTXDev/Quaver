@@ -1,14 +1,16 @@
 import { Response } from '#src/events/web/update';
 import type { QuaverClient, ReplyHandler } from '#src/lib';
-import { MessageOptionsBuilderType } from '#src/lib';
+import { MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { getLocaleString, type LocaleKey } from '#src/lib/locales';
 import type { QuaverNode, QuaverPlayer } from '#src/lib/music';
+import { LavalinkWSClientState } from '#src/lib/music/lavalink';
 import type { QuaverChannels } from '#src/lib/util';
 import { Check, getFailedChecks, settings } from '#src/lib/util';
 import type { Guild, GuildTextBasedChannel, Snowflake } from 'discord.js';
 import { ChannelType, GuildMember, PermissionsBitField } from 'discord.js';
-import { LavalinkWSClientState } from 'lavalink-ws-client';
-import { GuildBuilders, GuildFeatures, GuildSettings } from '.';
+import { GuildBuilders } from './GuildBuilders';
+import { GuildFeatures } from './GuildFeatures';
+import { GuildSettings } from './GuildSettings';
 
 type PlayerCreationData = {
     textChannel: QuaverChannels;

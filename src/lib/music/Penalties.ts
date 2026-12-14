@@ -1,30 +1,5 @@
 import type { QuaverNode } from './QuaverNode';
 
-/**
- * Node statistics interface (from Lavalink stats event)
- */
-interface NodeStats {
-    players: number;
-    playingPlayers: number;
-    uptime: number;
-    memory: {
-        free: number;
-        used: number;
-        allocated: number;
-        reservable: number;
-    };
-    cpu: {
-        cores: number;
-        systemLoad: number;
-        lavalinkLoad: number;
-    };
-    frameStats?: {
-        sent: number;
-        nulled: number;
-        deficit: number;
-    };
-}
-
 export interface PenaltyProvider {
     /**
      * Calculates the penalty count for the given node.
@@ -35,22 +10,20 @@ export interface PenaltyProvider {
 /**
  * Penalty calculation courtesy of:
  * https://github.com/duncte123/lavalink-client/blob/main/src/main/kotlin/dev/arbjerg/lavalink/internal/loadbalancing/Penalties.kt
- * 
+ *
  * Calculates load penalties for Lavalink nodes to enable intelligent load balancing.
  * Lower penalty = better node for new players.
  */
 export const Penalties = {
     /**
      * Calculate the total penalty for a node based on various metrics.
-     * 
+     *
      * @param node - The QuaverNode to calculate penalties for
      * @returns Total penalty score (lower is better)
      */
     calculate(node: QuaverNode): number {
-        // Access stats via type assertion since it's not in the type definitions
-        // but exists at runtime when the node receives stats from Lavalink
-        const stats = (node as { stats?: NodeStats }).stats;
-        
+        const stats = node.stats;
+
         if (!stats) {
             // No stats available yet, return high penalty
             return Number.MAX_SAFE_INTEGER;

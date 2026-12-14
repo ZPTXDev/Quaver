@@ -1,25 +1,27 @@
+import type { QuaverClient } from '#src/lib/QuaverClient';
 import {
     type MessageOptionsBuilderInputs,
     type MessageOptionsBuilderOptions,
     MessageOptionsBuilderType,
-    type QuaverClient,
     type TopLevelComponentBuilders,
-} from '#src/lib';
+} from '#src/lib/ReplyHandler';
 import { data } from '#src/lib/data';
 import type { Initialized, QuaverGuild } from '#src/lib/guild';
 import type { ComponentInteractions } from '#src/lib/interactions';
 import type { LocaleKey } from '#src/lib/locales';
-import type { QuaverPlayer } from '#src/lib/music';
+import type { LoadResult, QuaverPlayer, Song } from '#src/lib/music';
 import {
     acceptableSources,
     Check,
-    type QuaverChannels,
-    type QuaverSong,
     queryOverrides,
-    settings,
     sourceManagers as extSourceManagers,
-} from '#src/lib/util';
-import type { Song } from '@lavaclient/plugin-queue';
+} from './constants';
+import { settings } from './settings';
+import type {
+    LavaLyricsResponse,
+    QuaverChannels,
+    QuaverSong,
+} from './types';
 import {
     type BaseMessageOptions,
     ContainerBuilder,
@@ -29,8 +31,6 @@ import {
     type Snowflake,
     TextDisplayBuilder,
 } from 'discord.js';
-import type { LoadResult } from 'lavalink-protocol';
-import type { LavaLyricsResponse } from '.';
 
 type ColorTypes = 'success' | 'neutral' | 'warning' | 'error';
 
@@ -501,7 +501,7 @@ export function formatSessionLog(
         }
     }
 
-    let actionText = '';
+    let actionText: string;
     try {
         actionText = locale(
             localeKey as LocaleKey,

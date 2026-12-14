@@ -1,8 +1,14 @@
+import { logger } from '#src/lib/logger';
 import type { QuaverNode } from './QuaverNode';
 import type { QuaverPlayer, QuaverPlayerJSON } from './QuaverPlayer';
-import type { FetchOptions, PlayerManager } from 'lavaclient';
-import type { VoiceServerUpdate, VoiceStateUpdate } from 'lavaclient/dist/playerVoice';
-import type { Identifiable } from 'lavaclient/dist/tools';
+import {
+    BulkDestroyError,
+    type FetchOptions,
+    type Identifiable,
+    type PlayerManager,
+    type VoiceServerUpdate,
+    type VoiceStateUpdate,
+} from './lavalink';
 import type { QuaverCluster } from './QuaverCluster';
 import type { Guild, VoiceBasedChannel } from 'discord.js';
 
@@ -18,6 +24,18 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
 
     constructor(cluster: QuaverCluster) {
         this.cluster = cluster;
+    }
+
+    setNodeForGuild(guildId: string, nodeId: string): void {
+        this.guildNodeMap.set(guildId, nodeId);
+    }
+
+    deleteNodeForGuild(guildId: string): void {
+        this.guildNodeMap.delete(guildId);
+    }
+
+    getRegionPrefixForGuild(guildId: string): string | null {
+        return this.guildRegionPrefixMap.get(guildId) ?? null;
     }
 
     /**
@@ -121,8 +139,16 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
             // Convert undefined to false for explicit boolean selection
             const cacheFlag = typeof guildOrCache === 'boolean' ? guildOrCache : false;
             for (const node of this.cluster.nodes.values()) {
-                const players = await node.players.fetch(cacheFlag);
-                allPlayers.push(...(players as QuaverPlayer<QuaverNode>[]));
+                if (!this.cluster.isNodeReady(node)) continue;
+                try {
+                    const players = await node.players.fetch(cacheFlag);
+                    allPlayers.push(...(players as QuaverPlayer<QuaverNode>[]));
+                } catch (error) {
+                    logger.warn({
+                        message: `Failed to fetch players from node ${node.options.info.host}:${node.options.info.port}: ${error instanceof Error ? error.message : String(error)}`,
+                        label: 'Lavalink',
+                    });
+                }
             }
             return allPlayers;
         }
@@ -130,7 +156,22 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
         // Fetch specific guild's player
         const guildId = typeof guildOrCache === 'string' ? guildOrCache : guildOrCache.id;
         const node = this.getNodeForGuild(guildId);
-        return (await node?.players.fetch(guildId, options)) as QuaverPlayer<QuaverNode> | undefined;
+        if (!node) return undefined;
+        if (!options?.force && node.players.cache.has(guildId)) {
+            return node.players.cache.get(guildId);
+        }
+        if (!this.cluster.isNodeReady(node)) {
+            return node.players.cache.get(guildId);
+        }
+        try {
+            return (await node.players.fetch(guildId, options)) as QuaverPlayer<QuaverNode> | undefined;
+        } catch (error) {
+            logger.warn({
+                message: `Failed to fetch player for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                label: 'Lavalink',
+            });
+            return node.players.cache.get(guildId);
+        }
     }
 
     /**
@@ -213,24 +254,61 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
     destroy(): Promise<number>;
     async destroy(guild?: Identifiable, force?: boolean): Promise<boolean | number> {
         if (!guild) {
-            // Destroy all players
-            let count = 0;
-            for (const node of this.cluster.nodes.values()) {
-                count += await node.players.destroy();
-            }
-            this.guildNodeMap.clear();
-            return count;
+            return this.destroyAllPlayers();
         }
 
         const guildId = typeof guild === 'string' ? guild : guild.id;
         const node = this.getNodeForGuild(guildId);
-        const result = await node?.players.destroy(guildId, force) ?? false;
-        
-        if (result) {
+        if (!node) {
             this.guildNodeMap.delete(guildId);
+            return false;
         }
-        
-        return result;
+        const hadCachedPlayer = node.players.has(guildId);
+        try {
+            const result = await node.players.destroy(guildId, force);
+            if (result || !node.players.has(guildId)) {
+                this.guildNodeMap.delete(guildId);
+            }
+            return result;
+        } catch (error) {
+            logger.warn({
+                message: `Failed to destroy player for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                label: 'Lavalink',
+            });
+            node.players.cache.delete(guildId);
+            this.guildNodeMap.delete(guildId);
+            return hadCachedPlayer;
+        }
+    }
+
+    private async destroyAllPlayers(): Promise<number> {
+        let count = 0;
+        for (const node of this.cluster.nodes.values()) {
+            if (!this.cluster.isNodeReady(node)) {
+                node.players.cache.clear();
+                continue;
+            }
+            try {
+                count += await node.players.destroy();
+            } catch (error) {
+                if (error instanceof BulkDestroyError) {
+                    count += error.destroyedCount;
+                }
+                logger.warn({
+                    message: `Failed to destroy players on node ${node.options.info.host}:${node.options.info.port}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'Lavalink',
+                });
+            }
+        }
+        for (const [guildId, nodeId] of Array.from(
+            this.guildNodeMap.entries(),
+        )) {
+            const node = this.cluster.nodes.get(nodeId);
+            if (!node || !node.players.has(guildId)) {
+                this.guildNodeMap.delete(guildId);
+            }
+        }
+        return count;
     }
 
     /**
@@ -270,7 +348,15 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
             return false;
         }
 
-        return node.players.handleVoiceUpdate(update);
+        try {
+            return await node.players.handleVoiceUpdate(update);
+        } catch (error) {
+            logger.warn({
+                message: `Failed to forward voice update for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                label: 'Lavalink',
+            });
+            return false;
+        }
     }
 
     /**
