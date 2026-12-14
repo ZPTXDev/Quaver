@@ -14,6 +14,7 @@ import {
     TextInputStyle,
 } from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
+import { encodeInstanceId } from '../filename';
 import { canBotConnectToChannel } from '../permissions';
 import { asDataHandler, RemoteDataHandler } from '../RemoteDataHandler';
 import {
@@ -31,6 +32,12 @@ import {
 import type { InteractionActionRequest, SerializedInteraction } from '../types';
 
 describe('multiInstance permissions, serialization, RemoteInteraction & RemoteDataHandler', () => {
+    it('encodes distinct instance IDs without filename collisions', () => {
+        expect(encodeInstanceId('instance-2')).toBe('instance-2');
+        expect(encodeInstanceId('a.b')).not.toBe(encodeInstanceId('a_b'));
+        expect(encodeInstanceId('a_b')).not.toBe(encodeInstanceId('a_5f_b'));
+    });
+
     it('evaluates voice and stage channel connection permissions accurately', () => {
         const makeChannel = (
             type: ChannelType,
@@ -73,19 +80,29 @@ describe('multiInstance permissions, serialization, RemoteInteraction & RemoteDa
                 makeChannel(ChannelType.GuildStageVoice, [
                     PermissionsBitField.Flags.ViewChannel,
                     PermissionsBitField.Flags.Connect,
+                    PermissionsBitField.Flags.Speak,
                     PermissionsBitField.Flags.RequestToSpeak,
                 ]),
                 'bot-1',
             ),
-        ).toBe(true);
+        ).toBe(false);
         expect(
             canBotConnectToChannel(
                 makeChannel(ChannelType.GuildStageVoice, [
                     PermissionsBitField.Flags.ViewChannel,
                     PermissionsBitField.Flags.Connect,
-                    PermissionsBitField.Flags.MuteMembers,
-                    PermissionsBitField.Flags.MoveMembers,
-                    PermissionsBitField.Flags.ManageChannels,
+                    PermissionsBitField.StageModerator,
+                ]),
+                'bot-1',
+            ),
+        ).toBe(false);
+        expect(
+            canBotConnectToChannel(
+                makeChannel(ChannelType.GuildStageVoice, [
+                    PermissionsBitField.Flags.ViewChannel,
+                    PermissionsBitField.Flags.Connect,
+                    PermissionsBitField.Flags.Speak,
+                    PermissionsBitField.StageModerator,
                 ]),
                 'bot-1',
             ),

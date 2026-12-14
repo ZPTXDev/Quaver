@@ -1,5 +1,6 @@
 import { QuaverGuild } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
+import { getSecondaryInstanceFileSuffix } from '#src/lib/multiInstance/filename';
 import type { QuaverPlayerJSON } from '#src/lib/music';
 import type { QuaverClient } from '#src/lib/QuaverClient';
 import { MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
@@ -323,11 +324,10 @@ export class UpdateHandler {
                 if (settings.sessionRecovery?.enabled) {
                     states.savedAt = Date.now();
                     states.lavalinkSessionId = this.client.music.ws.session?.id;
-                    const statesFile =
-                        settings.multiInstance?.enabled &&
-                        settings.multiInstance.role === 'secondary'
-                            ? `states-${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`
-                            : 'states.json';
+                    const suffix = getSecondaryInstanceFileSuffix();
+                    const statesFile = suffix
+                        ? `states-${suffix}.json`
+                        : 'states.json';
                     await writeFile(
                         statesFile,
                         JSON.stringify(states, null, 4),
@@ -344,11 +344,10 @@ export class UpdateHandler {
                 !['exit', 'update', 'SIGINT', 'SIGTERM'].includes(eventType) &&
                 err
             ) {
-                const errorLogFile =
-                    settings.multiInstance?.enabled &&
-                    settings.multiInstance.role === 'secondary'
-                        ? `error-${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.log`
-                        : 'error.log';
+                const suffix = getSecondaryInstanceFileSuffix();
+                const errorLogFile = suffix
+                    ? `error-${suffix}.log`
+                    : 'error.log';
                 logger.info(`Logging additional output to ${errorLogFile}.`);
                 try {
                     const timestamp = new Date().toISOString();

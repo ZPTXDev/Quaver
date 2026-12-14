@@ -1,3 +1,4 @@
+import { getSecondaryInstanceFileSuffix } from '#src/lib/multiInstance/filename';
 import { settings } from '#src/lib/util/settings';
 import {
     addColors,
@@ -8,6 +9,8 @@ import {
     transports,
 } from 'winston';
 import LokiTransport from 'winston-loki';
+
+const secondaryLogSuffix = getSecondaryInstanceFileSuffix();
 
 addColors({
     verbose: 'blackBG dim bold',
@@ -66,19 +69,15 @@ export const logger = createLogger({
             ),
         }),
         new transports.File({
-            filename:
-                settings.multiInstance?.enabled &&
-                settings.multiInstance.role === 'secondary'
-                    ? `logs/${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-error.log`
-                    : 'logs/error.log',
+            filename: secondaryLogSuffix
+                ? `logs/${secondaryLogSuffix}-error.log`
+                : 'logs/error.log',
             level: 'error',
         }),
         new transports.File({
-            filename:
-                settings.multiInstance?.enabled &&
-                settings.multiInstance.role === 'secondary'
-                    ? `logs/${settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-log.log`
-                    : 'logs/log.log',
+            filename: secondaryLogSuffix
+                ? `logs/${secondaryLogSuffix}-log.log`
+                : 'logs/log.log',
         }),
         ...(settings.grafanaLogging
             ? [

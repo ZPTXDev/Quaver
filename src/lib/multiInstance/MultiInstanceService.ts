@@ -2,11 +2,13 @@ import type { QuaverClient } from '#src/lib/QuaverClient';
 import { data } from '#src/lib/data';
 import type { AllInteractions, QuaverInteraction } from '#src/lib/interactions';
 import { logger } from '#src/lib/logger';
+import { confirmationTimeout, searchState } from '#src/lib/state';
 import { settings } from '#src/lib/util/settings';
 import {
     type Guild,
     GuildMember,
     InteractionCallbackResponse,
+    InteractionResponse,
     Message,
     type Snowflake,
 } from 'discord.js';
@@ -28,11 +30,11 @@ import type {
     InstanceVoiceUpdate,
     InteractionActionRequest,
     InteractionActionResponse,
+    InteractionCompletePayload,
     PermissionCheckRequest,
     PermissionCheckResponse,
     RoutingDecision,
     SmartQueueSyncPayload,
-    WebBroadcastPayload,
 } from './types';
 
 export interface MultiInstanceServiceConfig {
@@ -55,6 +57,7 @@ interface PendingAllocation {
     instanceId: string;
     guildId: Snowflake;
     voiceChannelId: Snowflake;
+    ownerInteractionId: Snowflake;
     expiresAt: number;
 }
 
@@ -95,8 +98,8 @@ function extractMessageFromResult(result: unknown): Message | null {
     if (result instanceof Message) {
         return result;
     }
-    if (result && typeof result === 'object' && 'id' in result) {
-        return result as Message;
+    if (result instanceof InteractionResponse) {
+        return null;
     }
     return null;
 }
@@ -197,6 +200,14 @@ export class MultiInstanceService {
         );
 
         socket.on(
+            'interaction:complete',
+            (payload: InteractionCompletePayload): void => {
+                if (!registeredId) return;
+                this.handleInteractionComplete(registeredId, payload);
+            },
+        );
+
+        socket.on(
             'data:request',
             async (
                 req: DataProxyRequest,
@@ -206,10 +217,6 @@ export class MultiInstanceService {
                 ack?.(res);
             },
         );
-
-        socket.on('web:broadcast', (payload: WebBroadcastPayload): void => {
-            this.handleWebBroadcast(payload);
-        });
 
         socket.on('disconnect', (): void => {
             if (!registeredId) return;
@@ -289,6 +296,25 @@ export class MultiInstanceService {
         }
     }
 
+    private handleInteractionComplete(
+        instanceId: string,
+        payload: InteractionCompletePayload,
+    ): void {
+        if (payload.guildId) {
+            this.releaseAllocationForInteraction(
+                instanceId,
+                payload.guildId,
+                payload.interactionId,
+            );
+        }
+        if (!payload.ok) {
+            logger.error({
+                message: `Secondary '${instanceId}' failed while executing interaction ${payload.interactionId}: ${payload.error ?? 'Unknown error'}`,
+                label: 'MultiInstance',
+            });
+        }
+    }
+
     private async handleDataRequest(
         req: DataProxyRequest,
     ): Promise<DataProxyResponse> {
@@ -314,10 +340,29 @@ export class MultiInstanceService {
         }
     }
 
-    private handleWebBroadcast(payload: WebBroadcastPayload): void {
-        if (!settings.features.web.enabled) return;
-        if (this.client.music?.players.cache.has(payload.guildId)) return;
-        this.io.to(`guild:${payload.guildId}`).emit(payload.event, ...payload.args);
+    private trackResponseMessage(
+        entry: ActiveInteractionEntry,
+        result: unknown,
+        hasComponents: boolean,
+    ): Message | null {
+        const msg = extractMessageFromResult(result);
+        if (msg?.id) {
+            entry.messages.set(msg.id, msg);
+            this.recordMessageOwner(msg.id, entry.instanceId);
+            return msg;
+        }
+        if (result instanceof InteractionResponse && hasComponents) {
+            void result
+                .fetch()
+                .then((fetched): void => {
+                    if (fetched?.id) {
+                        entry.messages.set(fetched.id, fetched);
+                        this.recordMessageOwner(fetched.id, entry.instanceId);
+                    }
+                })
+                .catch((): void => undefined);
+        }
+        return null;
     }
 
     private async handleInteractionAction(
@@ -333,11 +378,8 @@ export class MultiInstanceService {
         }
         try {
             const result = await this.invokeInteractionAction(entry, req);
-            const msg = extractMessageFromResult(result);
-            if (msg?.id) {
-                entry.messages.set(msg.id, msg);
-                this.recordMessageOwner(msg.id, entry.instanceId);
-            }
+            const hasComponents = Boolean(req.payload?.components?.length);
+            const msg = this.trackResponseMessage(entry, result, hasComponents);
             const inter = entry.interaction as unknown as {
                 replied?: boolean;
                 deferred?: boolean;
@@ -430,6 +472,19 @@ export class MultiInstanceService {
         return false;
     }
 
+    private isSecondaryCandidateFree(
+        instanceId: string,
+        guildId: Snowflake,
+    ): boolean {
+        const current = this.instances.get(instanceId);
+        if (!current) return false;
+        return (
+            current.guildIds.has(guildId) &&
+            !current.voiceChannels.has(guildId) &&
+            !this.hasPendingAllocationForInstance(instanceId, guildId)
+        );
+    }
+
     private findInstanceInVoiceChannel(
         guildId: Snowflake,
         voiceChannelId: Snowflake,
@@ -493,6 +548,7 @@ export class MultiInstanceService {
     private async findFreeInstanceForVoiceChannel(
         guild: Guild,
         voiceChannelId: Snowflake,
+        ownerInteractionId: Snowflake,
     ): Promise<string | null> {
         const channel = guild.channels.cache.get(voiceChannelId);
         const mainUserId = this.client.user?.id;
@@ -505,14 +561,8 @@ export class MultiInstanceService {
         }
 
         const candidates = [...this.instances.values()]
-            .filter(
-                (entry): boolean =>
-                    entry.guildIds.has(guild.id) &&
-                    !entry.voiceChannels.has(guild.id) &&
-                    !this.hasPendingAllocationForInstance(
-                        entry.instanceId,
-                        guild.id,
-                    ),
+            .filter((entry): boolean =>
+                this.isSecondaryCandidateFree(entry.instanceId, guild.id),
             )
             .sort((a, b): number => {
                 const diff = a.voiceChannels.size - b.voiceChannels.size;
@@ -527,14 +577,17 @@ export class MultiInstanceService {
                 guild,
                 voiceChannelId,
             );
-            if (canConnect) {
-                this.reserveAllocation(
-                    candidate.instanceId,
-                    guild.id,
-                    voiceChannelId,
-                );
-                return candidate.instanceId;
+            if (!canConnect) continue;
+            if (!this.isSecondaryCandidateFree(candidate.instanceId, guild.id)) {
+                continue;
             }
+            this.reserveAllocation(
+                candidate.instanceId,
+                guild.id,
+                voiceChannelId,
+                ownerInteractionId,
+            );
+            return candidate.instanceId;
         }
 
         return null;
@@ -544,17 +597,31 @@ export class MultiInstanceService {
         instanceId: string,
         guildId: Snowflake,
         voiceChannelId: Snowflake,
+        ownerInteractionId: Snowflake,
     ): void {
         this.pendingAllocations.set(`${instanceId}:${guildId}`, {
             instanceId,
             guildId,
             voiceChannelId,
+            ownerInteractionId,
             expiresAt: Date.now() + ALLOCATION_TTL_MS,
         });
     }
 
     private releaseAllocation(instanceId: string, guildId: Snowflake): void {
         this.pendingAllocations.delete(`${instanceId}:${guildId}`);
+    }
+
+    private releaseAllocationForInteraction(
+        instanceId: string,
+        guildId: Snowflake,
+        interactionId: Snowflake,
+    ): void {
+        const key = `${instanceId}:${guildId}`;
+        const existing = this.pendingAllocations.get(key);
+        if (existing && existing.ownerInteractionId === interactionId) {
+            this.pendingAllocations.delete(key);
+        }
     }
 
     private clearAllocationsForInstance(instanceId: string): void {
@@ -607,6 +674,27 @@ export class MultiInstanceService {
         });
     }
 
+    private resolveMessageBoundRoute(
+        interaction: QuaverInteraction<AllInteractions>,
+    ): RoutingDecision | null {
+        const isFromMsg =
+            interaction.isMessageComponent() ||
+            (interaction.isModalSubmit() && interaction.isFromMessage());
+        if (!isFromMsg || !interaction.message?.id) return null;
+
+        const messageId = interaction.message.id;
+        if (searchState[messageId] || confirmationTimeout[messageId]) {
+            return { kind: 'local' };
+        }
+        const owner = this.getMessageOwner(messageId);
+        if (!owner) return null;
+        if (owner === this.config.id) return { kind: 'local' };
+        if (this.instances.has(owner)) {
+            return { kind: 'remote', instanceId: owner };
+        }
+        return null;
+    }
+
     public async routeInteraction(
         interaction: QuaverInteraction<AllInteractions>,
     ): Promise<RoutingDecision> {
@@ -617,25 +705,13 @@ export class MultiInstanceService {
             return { kind: 'local' };
         }
 
-        if (
-            (interaction.isMessageComponent() ||
-                (interaction.isModalSubmit() && interaction.isFromMessage())) &&
-            interaction.message?.id
-        ) {
-            const owner = this.getMessageOwner(interaction.message.id);
-            if (owner && owner !== this.config.id && this.instances.has(owner)) {
-                return { kind: 'remote', instanceId: owner };
-            }
-            if (owner === this.config.id) {
-                return { kind: 'local' };
-            }
-        }
+        const messageRoute = this.resolveMessageBoundRoute(interaction);
+        if (messageRoute) return messageRoute;
 
         const userVoiceChannelId =
             interaction.member instanceof GuildMember
                 ? interaction.member.voice.channelId
                 : null;
-
         if (!userVoiceChannelId) {
             return { kind: 'local' };
         }
@@ -657,6 +733,7 @@ export class MultiInstanceService {
         const freeInstance = await this.findFreeInstanceForVoiceChannel(
             interaction.guild,
             userVoiceChannelId,
+            interaction.id,
         );
         if (!freeInstance) {
             return { kind: 'error', localeKey: 'CHECK.NO_FREE_INSTANCE' };
@@ -671,12 +748,18 @@ export class MultiInstanceService {
         interaction: QuaverInteraction<AllInteractions>,
     ): Promise<boolean> {
         const target = this.instances.get(instanceId);
-        if (!target) return false;
+        const serialized = target ? serializeInteraction(interaction) : null;
+        if (!target || !serialized) {
+            if (interaction.guildId) {
+                this.releaseAllocationForInteraction(
+                    instanceId,
+                    interaction.guildId,
+                    interaction.id,
+                );
+            }
+            return false;
+        }
 
-        const serialized = serializeInteraction(interaction);
-        if (!serialized) return false;
-
-        const guildId = interaction.guildId;
         this.activeInteractions.set(interaction.id, {
             interaction,
             instanceId,
@@ -684,37 +767,31 @@ export class MultiInstanceService {
             expiresAt: Date.now() + INTERACTION_TTL_MS,
         });
 
-        try {
-            const ack = await new Promise<DispatchAck>((resolve): void => {
-                const timer = setTimeout((): void => {
-                    resolve({
-                        ok: false,
-                        error: `Timed out waiting for secondary '${instanceId}'`,
-                    });
-                }, this.config.requestTimeoutMs);
-
-                target.socket.emit(
-                    'interaction:dispatch',
-                    serialized,
-                    (res?: DispatchAck): void => {
-                        clearTimeout(timer);
-                        resolve(res ?? { ok: true });
-                    },
-                );
-            });
-
-            if (!ack.ok) {
-                logger.error({
-                    message: `Secondary '${instanceId}' failed to execute interaction ${interaction.id}: ${ack.error ?? 'Unknown error'}`,
-                    label: 'MultiInstance',
+        const ack = await new Promise<DispatchAck>((resolve): void => {
+            const timer = setTimeout((): void => {
+                resolve({
+                    ok: false,
+                    error: `Timed out waiting for secondary '${instanceId}' to accept interaction`,
                 });
-            }
-            return ack.ok;
-        } finally {
-            if (guildId) {
-                this.releaseAllocation(instanceId, guildId);
-            }
+            }, this.config.requestTimeoutMs);
+
+            target.socket.emit(
+                'interaction:dispatch',
+                serialized,
+                (res?: DispatchAck): void => {
+                    clearTimeout(timer);
+                    resolve(res ?? { ok: true });
+                },
+            );
+        });
+
+        if (!ack.ok) {
+            logger.error({
+                message: `Secondary '${instanceId}' failed to accept interaction ${interaction.id}: ${ack.error ?? 'Unknown error'}`,
+                label: 'MultiInstance',
+            });
         }
+        return ack.ok;
     }
 
     public broadcastSmartQueueUpdate(

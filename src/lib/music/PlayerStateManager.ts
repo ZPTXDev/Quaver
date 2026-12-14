@@ -1,4 +1,5 @@
 import { logger } from '#src/lib/logger';
+import { getSecondaryInstanceFileSuffix } from '#src/lib/multiInstance/filename';
 import type { PlayerStatesRecord } from '#src/lib/music/types';
 import { settings } from '#src/lib/util';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
@@ -9,14 +10,9 @@ export class PlayerStateManager {
     constructor(filePath?: string) {
         if (filePath) {
             this.filePath = filePath;
-        } else if (
-            settings.multiInstance?.enabled &&
-            settings.multiInstance.role === 'secondary'
-        ) {
-            const safeId = settings.multiInstance.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-            this.filePath = `states-${safeId}.json`;
         } else {
-            this.filePath = 'states.json';
+            const suffix = getSecondaryInstanceFileSuffix();
+            this.filePath = suffix ? `states-${suffix}.json` : 'states.json';
         }
     }
 

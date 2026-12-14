@@ -319,5 +319,44 @@ describe('SettingsSchema', () => {
             namespace: 'no-leading-slash',
         };
         expect(SettingsSchema.safeParse(badNamespace).success).toBe(false);
+
+        const rootNamespace = createValidSettingsInput();
+        rootNamespace.features.web.enabled = true;
+        rootNamespace.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 's'.repeat(32),
+            namespace: '/',
+        };
+        expect(SettingsSchema.safeParse(rootNamespace).success).toBe(false);
+
+        const secMissingId = createValidSettingsInput();
+        secMissingId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(secMissingId).success).toBe(false);
+
+        const secMainId = createValidSettingsInput();
+        secMainId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'main',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(secMainId).success).toBe(false);
+
+        const unsafeId = createValidSettingsInput();
+        unsafeId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'a.b',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(unsafeId).success).toBe(false);
     });
 });

@@ -1,4 +1,4 @@
-import { MessageOptionsBuilderType } from '#src/lib';
+import { MessageOptionsBuilderType, type QuaverClient } from '#src/lib';
 import { data } from '#src/lib/data';
 import type { Initialized } from '#src/lib/guild';
 import { QuaverGuild } from '#src/lib/guild';
@@ -168,6 +168,83 @@ async function restorePlayer(
     }
 }
 
+async function restoreSecondarySessions(
+    client: QuaverClient,
+    stateManager: PlayerStateManager,
+    states: PlayerStatesRecord,
+    shouldAttemptRestore: boolean,
+    resumed: boolean,
+): Promise<void> {
+    const entries = Object.entries(states).filter(
+        ([, snapshot]): snapshot is QuaverPlayerJSON =>
+            Boolean(snapshot && typeof snapshot === 'object'),
+    );
+    if (!shouldAttemptRestore || entries.length === 0) {
+        await stateManager.delete();
+        return;
+    }
+
+    const ready = await client.multiInstanceWorker?.waitUntilReady(
+        settings.multiInstance?.requestTimeoutMs ?? 15000,
+    );
+    if (!ready) {
+        logger.warn(
+            'Coordinator not ready; retaining secondary session recovery snapshot without consuming a restore attempt.',
+        );
+        return;
+    }
+
+    states.attempts = (states.attempts ?? 0) + 1;
+    await stateManager.save(states);
+
+    for (const [guildId, snapshot] of entries) {
+        const discordGuild = client.guilds.cache.get(guildId);
+        if (!discordGuild) continue;
+        try {
+            const guild = await QuaverGuild.wrap(discordGuild);
+            await restorePlayer(guild, snapshot, resumed);
+        } catch (error) {
+            logger.error(
+                `[G ${guildId}] Failed to wrap or restore secondary player`,
+                error,
+            );
+        }
+    }
+    await stateManager.delete();
+}
+
+async function restoreMainSessions(
+    client: QuaverClient,
+    states: PlayerStatesRecord,
+    resumed: boolean,
+): Promise<void> {
+    for await (const [
+        guildId,
+        guildData,
+    ] of data.guild.instance.iterator()) {
+        const discordGuild = client.guilds.cache.get(guildId);
+        if (!discordGuild) continue;
+        const guild = await QuaverGuild.wrap(discordGuild);
+        const snapshot = states[guildId];
+        if (snapshot) {
+            const restored = await restorePlayer(guild, snapshot, resumed);
+            if (restored) continue;
+        }
+        if (
+            get(guildData, 'settings.stay.enabled') &&
+            (await guild.features.isFeatureActive('stay'))
+        ) {
+            const player = client.music.players.create(guild);
+            player.queue.channel = guild.channels.cache.get(
+                get(guildData, 'settings.stay.text'),
+            ) as QuaverChannels;
+            player.voice.connect(get(guildData, 'settings.stay.channel'), {
+                deafened: true,
+            });
+        }
+    }
+}
+
 export default {
     name: 'ready',
     once: false,
@@ -183,59 +260,40 @@ export default {
             }, 1_000);
             return;
         }
+
         const stateManager = new PlayerStateManager();
         let states: PlayerStatesRecord = {};
+        let shouldAttemptRestore = false;
         if (settings.sessionRecovery?.enabled) {
             states = await stateManager.read();
             if (!stateManager.shouldRestore(states)) {
                 await stateManager.delete();
                 states = {};
             } else {
-                states.attempts = (states.attempts ?? 0) + 1;
-                await stateManager.save(states);
+                shouldAttemptRestore = true;
             }
         }
+
         const isSecondary = Boolean(
             settings.multiInstance?.enabled &&
                 settings.multiInstance.role === 'secondary',
         );
         if (isSecondary) {
-            for (const [guildId, snapshot] of Object.entries(states)) {
-                if (!snapshot || typeof snapshot !== 'object') continue;
-                const discordGuild = client.guilds.cache.get(guildId);
-                if (!discordGuild) continue;
-                const guild = await QuaverGuild.wrap(discordGuild);
-                await restorePlayer(guild, snapshot, !!event?.resumed);
-            }
-            await stateManager.delete();
+            await restoreSecondarySessions(
+                client,
+                stateManager,
+                states,
+                shouldAttemptRestore,
+                !!event?.resumed,
+            );
             return;
         }
-        for await (const [
-            guildId,
-            guildData,
-        ] of data.guild.instance.iterator()) {
-            const discordGuild = client.guilds.cache.get(guildId);
-            if (!discordGuild) continue;
-            const guild = await QuaverGuild.wrap(discordGuild);
-            const snapshot = states[guildId];
-            if (snapshot) {
-                const restored = await restorePlayer(
-                    guild,
-                    snapshot,
-                    !!event?.resumed,
-                );
-                if (restored) continue;
-            }
-            if (get(guildData, 'settings.stay.enabled') && await guild.features.isFeatureActive('stay')) {
-                const player = client.music.players.create(guild);
-                player.queue.channel = guild.channels.cache.get(
-                    get(guildData, 'settings.stay.text'),
-                ) as QuaverChannels;
-                player.voice.connect(get(guildData, 'settings.stay.channel'), {
-                    deafened: true,
-                });
-            }
+
+        if (shouldAttemptRestore) {
+            states.attempts = (states.attempts ?? 0) + 1;
+            await stateManager.save(states);
         }
+        await restoreMainSessions(client, states, !!event?.resumed);
         await stateManager.delete();
     },
 };

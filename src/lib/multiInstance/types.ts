@@ -163,15 +163,16 @@ export interface DataProxyResponse {
     error?: string;
 }
 
-export interface WebBroadcastPayload {
-    guildId: Snowflake;
-    event: string;
-    args: unknown[];
-}
-
 export interface SmartQueueSyncPayload {
     guildId: Snowflake;
     enabled: boolean;
+}
+
+export interface InteractionCompletePayload {
+    interactionId: Snowflake;
+    guildId: Snowflake | null;
+    ok: boolean;
+    error?: string;
 }
 
 export interface DispatchAck {

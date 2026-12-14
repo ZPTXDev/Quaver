@@ -318,12 +318,23 @@ export const SettingsSchema = z.object({
         .object({
             enabled: z.boolean().default(false),
             role: z.enum(['main', 'secondary']).default('main'),
-            id: z.string().min(1, 'Instance ID must not be empty').default('main'),
+            id: z
+                .string()
+                .min(1, 'Instance ID must not be empty')
+                .regex(
+                    /^[a-zA-Z0-9_-]+$/,
+                    'Instance ID may only contain letters, numbers, hyphens, and underscores',
+                )
+                .optional(),
             secret: z.string().optional(),
             mainUrl: z.url().optional(),
             namespace: z
                 .string()
                 .startsWith('/', 'Namespace must start with /')
+                .refine(
+                    (val): boolean => val !== '/',
+                    'Namespace must not be "/" (reserved for web integration)',
+                )
                 .default('/multi-instance'),
             requestTimeoutMs: z.number().int().positive().default(15000),
         })
@@ -353,13 +364,29 @@ export const SettingsSchema = z.object({
                 'Web integration must be enabled when running as a multi-instance main coordinator.',
         });
     }
-    if (mi.role === 'secondary' && !mi.mainUrl) {
-        ctx.addIssue({
-            code: 'custom',
-            path: ['multiInstance', 'mainUrl'],
-            message:
-                'mainUrl is required when running as a multi-instance secondary worker.',
-        });
+    if (mi.role === 'secondary') {
+        if (!mi.mainUrl) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'mainUrl'],
+                message:
+                    'mainUrl is required when running as a multi-instance secondary worker.',
+            });
+        }
+        if (!mi.id) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'id'],
+                message:
+                    'An explicit instance ID is required when running as a multi-instance secondary worker.',
+            });
+        } else if (mi.id === 'main') {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'id'],
+                message: 'Secondary instance ID must not be "main".',
+            });
+        }
     }
 });
 

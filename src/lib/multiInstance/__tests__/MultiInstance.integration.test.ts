@@ -516,6 +516,11 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         };
 
         await mainClient.interactionHandler.handle(realInteraction);
+        await waitFor(
+            () =>
+                executedCommands.length === 1 &&
+                realReply.mock.calls.length === 1,
+        );
         expect(executedCommands).toEqual(['skip']);
         expect(realReply).toHaveBeenCalledTimes(1);
 
@@ -567,8 +572,38 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         };
 
         await mainClient.interactionHandler.handle(btnInteraction);
+        await waitFor(
+            () =>
+                executedButtons.length === 1 &&
+                cancelReply.mock.calls.length === 1,
+        );
         expect(executedButtons).toEqual(['cancel']);
         expect(cancelReply).toHaveBeenCalledTimes(1);
+
+        const { searchState } = await import('#src/lib/state');
+        searchState['msg-main-search'] = {
+            pages: [],
+            timeout: setTimeout(() => undefined, 60_000),
+            selected: [],
+        };
+        const mainSearchSelect: any = {
+            ...btnInteraction,
+            id: 'inter-search-main',
+            customId: 'search',
+            member: makeMember('u-1', 'vc-2'),
+            message: {
+                id: 'msg-main-search',
+                channelId: 'tc-1',
+                guildId: 'g-1',
+                interactionMetadata: { user: { id: 'u-1' } },
+                components: [],
+            },
+        };
+        expect(await service.routeInteraction(mainSearchSelect)).toEqual({
+            kind: 'local',
+        });
+        clearTimeout(searchState['msg-main-search'].timeout);
+        delete searchState['msg-main-search'];
 
         const remoteData = asDataHandler(
             new RemoteDataHandler((req) => worker2.sendDataProxyRequest(req)),
@@ -583,14 +618,6 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         await waitFor(() => setAlternate.mock.calls.length === 1);
         expect(setAlternate).toHaveBeenCalledWith(true);
 
-        mainPlayers.delete('g-1');
-        const emitSpy = vi.fn();
-        const toSpy = vi
-            .spyOn(ioServer, 'to')
-            .mockReturnValue({ emit: emitSpy } as any);
-        worker2.forwardWebUpdate('g-1', 'queueUpdate', [{ tracks: [] }]);
-        await waitFor(() => emitSpy.mock.calls.length === 1);
-        expect(toSpy).toHaveBeenCalledWith('guild:g-1');
-        expect(emitSpy).toHaveBeenCalledWith('queueUpdate', { tracks: [] });
+        expect(await worker2.waitUntilReady(1000)).toBe(true);
     });
 });

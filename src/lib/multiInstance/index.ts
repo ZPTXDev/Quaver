@@ -1,3 +1,4 @@
+export * from './filename';
 export * from './MultiInstanceService';
 export * from './MultiInstanceWorker';
 export * from './permissions';

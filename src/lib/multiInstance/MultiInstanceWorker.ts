@@ -1,4 +1,5 @@
 import type { QuaverClient } from '#src/lib/QuaverClient';
+import { QuaverGuild } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
 import { settings } from '#src/lib/util/settings';
 import type { GuildBasedChannel, GuildMember, Snowflake, User } from 'discord.js';
@@ -15,11 +16,11 @@ import type {
     InstanceVoiceUpdate,
     InteractionActionRequest,
     InteractionActionResponse,
+    InteractionCompletePayload,
     PermissionCheckRequest,
     PermissionCheckResponse,
     SerializedInteraction,
     SmartQueueSyncPayload,
-    WebBroadcastPayload,
 } from './types';
 
 export interface MultiInstanceWorkerConfig {
@@ -35,6 +36,8 @@ export class MultiInstanceWorker {
     private readonly config: MultiInstanceWorkerConfig;
     private socket: Socket | null = null;
     private connected = false;
+    private registered = false;
+    private readyWaiters: Array<(ready: boolean) => void> = [];
 
     constructor(
         client: QuaverClient,
@@ -56,8 +59,38 @@ export class MultiInstanceWorker {
         return this.connected;
     }
 
+    public get isReady(): boolean {
+        return this.connected && this.registered;
+    }
+
     public get instanceId(): string {
         return this.config.id;
+    }
+
+    public waitUntilReady(timeoutMs?: number): Promise<boolean> {
+        if (this.isReady) return Promise.resolve(true);
+        const waitMs = timeoutMs ?? this.config.requestTimeoutMs;
+        return new Promise<boolean>((resolve): void => {
+            const onReady = (ready: boolean): void => {
+                clearTimeout(timer);
+                resolve(ready);
+            };
+            const timer = setTimeout((): void => {
+                this.readyWaiters = this.readyWaiters.filter(
+                    (fn): boolean => fn !== onReady,
+                );
+                resolve(false);
+            }, waitMs);
+            this.readyWaiters.push(onReady);
+        });
+    }
+
+    private notifyReadyWaiters(ready: boolean): void {
+        const waiters = this.readyWaiters;
+        this.readyWaiters = [];
+        for (const fn of waiters) {
+            fn(ready);
+        }
     }
 
     public connect(): void {
@@ -77,6 +110,7 @@ export class MultiInstanceWorker {
 
         socket.on('connect', (): void => {
             this.connected = true;
+            this.registered = false;
             logger.info({
                 message: `Connected to main instance at ${url} as '${this.config.id}'.`,
                 label: 'MultiInstance',
@@ -86,6 +120,7 @@ export class MultiInstanceWorker {
 
         socket.on('disconnect', (reason): void => {
             this.connected = false;
+            this.registered = false;
             logger.warn({
                 message: `Disconnected from main instance (${reason}).`,
                 label: 'MultiInstance',
@@ -101,12 +136,12 @@ export class MultiInstanceWorker {
 
         socket.on(
             'interaction:dispatch',
-            async (
+            (
                 serialized: SerializedInteraction,
                 ack?: (res: DispatchAck) => void,
-            ): Promise<void> => {
-                const res = await this.handleDispatchedInteraction(serialized);
-                ack?.(res);
+            ): void => {
+                ack?.({ ok: true });
+                void this.runDispatchedInteraction(serialized);
             },
         );
 
@@ -157,13 +192,42 @@ export class MultiInstanceWorker {
             payload,
             (ack?: InstanceRegistrationAck): void => {
                 if (!ack?.ok) {
+                    this.registered = false;
                     logger.error({
                         message: `Failed to register secondary '${this.config.id}': ${ack?.error ?? 'Unknown error'}`,
                         label: 'MultiInstance',
                     });
+                    return;
                 }
+                this.registered = true;
+                this.notifyReadyWaiters(true);
+                void this.reconcileActivePlayerSettings();
             },
         );
+    }
+
+    private async reconcileActivePlayerSettings(): Promise<void> {
+        const players = this.client.music?.players.cache;
+        if (!players || players.size === 0) return;
+
+        for (const [guildId, player] of players) {
+            try {
+                const discordGuild = this.client.guilds.cache.get(guildId);
+                if (!discordGuild) continue;
+                const guild = await QuaverGuild.wrap(discordGuild);
+                const enabled =
+                    Boolean(await guild.settings.get<boolean>('smartqueue')) &&
+                    (await guild.features.isFeatureActive('smartqueue'));
+                if (player.memory && player.memory.alternate !== enabled) {
+                    await player.setAlternate(enabled);
+                }
+            } catch (error) {
+                logger.warn({
+                    message: `Failed reconciling smartqueue setting for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'MultiInstance',
+                });
+            }
+        }
     }
 
     public reportVoiceState(
@@ -179,16 +243,6 @@ export class MultiInstanceWorker {
         if (!this.socket || !this.connected) return;
         const payload: InstanceGuildUpdate = { guildId, joined };
         this.socket.emit('instance:guildUpdate', payload);
-    }
-
-    public forwardWebUpdate(
-        guildId: Snowflake,
-        event: string,
-        args: unknown[],
-    ): void {
-        if (!this.socket || !this.connected) return;
-        const payload: WebBroadcastPayload = { guildId, event, args };
-        this.socket.emit('web:broadcast', payload);
     }
 
     public sendInteractionAction(
@@ -238,6 +292,20 @@ export class MultiInstanceWorker {
         const guild = this.client.guilds.cache.get(req.guildId);
         const channel = guild?.channels.cache.get(req.channelId);
         return canBotConnectToChannel(channel, botUserId);
+    }
+
+    private async runDispatchedInteraction(
+        serialized: SerializedInteraction,
+    ): Promise<void> {
+        const result = await this.handleDispatchedInteraction(serialized);
+        if (!this.socket || !this.connected) return;
+        const completion: InteractionCompletePayload = {
+            interactionId: serialized.id,
+            guildId: serialized.guildId,
+            ok: result.ok,
+            error: result.error,
+        };
+        this.socket.emit('interaction:complete', completion);
     }
 
     private async handleDispatchedInteraction(
@@ -296,5 +364,7 @@ export class MultiInstanceWorker {
         this.socket.disconnect();
         this.socket = null;
         this.connected = false;
+        this.registered = false;
+        this.notifyReadyWaiters(false);
     }
 }
