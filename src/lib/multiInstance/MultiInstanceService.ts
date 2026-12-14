@@ -35,7 +35,25 @@ import type {
     PermissionCheckResponse,
     RoutingDecision,
     SmartQueueSyncPayload,
+    WebGuildInstanceSummary,
+    WebGuildSummaryEntry,
+    WebGuildSummaryRequest,
+    WebGuildSummaryResponse,
+    WebInstancesResponse,
+    WebPlaybackEventPayload,
+    WebPlayerRequest,
+    WebPlayerResponse,
+    WebUpdateRequest,
+    WebUpdateResponse,
 } from './types';
+import {
+    getGuildWebRoom,
+    getLocalGuildPlaybackSummary,
+    getPlayerWebRoom,
+    isGuildWideWebEvent,
+    isSummaryChangingWebEvent,
+    shouldSecondaryForwardWebEvent,
+} from './webHelpers';
 
 export interface MultiInstanceServiceConfig {
     id: string;
@@ -116,6 +134,10 @@ export class MultiInstanceService {
         ActiveInteractionEntry
     >();
     private readonly messageOwners = new Map<Snowflake, MessageOwnerEntry>();
+    private readonly instancesBroadcastTimers = new Map<
+        Snowflake,
+        NodeJS.Timeout
+    >();
     private readonly cleanupTimer: NodeJS.Timeout;
 
     constructor(
@@ -218,12 +240,22 @@ export class MultiInstanceService {
             },
         );
 
+        socket.on(
+            'web:playbackEvent',
+            (payload: WebPlaybackEventPayload): void => {
+                if (!registeredId) return;
+                this.handleWebPlaybackEvent(registeredId, payload);
+            },
+        );
+
         socket.on('disconnect', (): void => {
             if (!registeredId) return;
             const current = this.instances.get(registeredId);
             if (current && current.socket.id === socket.id) {
+                const affectedGuilds = [...current.guildIds];
                 this.instances.delete(registeredId);
                 this.clearAllocationsForInstance(registeredId);
+                this.scheduleInstancesBroadcastForGuilds(affectedGuilds);
                 logger.warn({
                     message: `Secondary instance '${registeredId}' (${current.botTag}) disconnected.`,
                     label: 'MultiInstance',
@@ -260,6 +292,7 @@ export class MultiInstanceService {
             guildIds: new Set(payload.guildIds ?? []),
             voiceChannels,
         });
+        this.scheduleInstancesBroadcastForGuilds(payload.guildIds ?? []);
         logger.info({
             message: `Registered secondary instance '${payload.instanceId}' (${payload.botTag}, ${payload.guildIds.length} guild(s)).`,
             label: 'MultiInstance',
@@ -279,6 +312,7 @@ export class MultiInstanceService {
             entry.voiceChannels.delete(payload.guildId);
         }
         this.releaseAllocation(instanceId, payload.guildId);
+        this.scheduleInstancesBroadcast(payload.guildId);
     }
 
     private handleGuildUpdate(
@@ -294,6 +328,7 @@ export class MultiInstanceService {
             entry.voiceChannels.delete(payload.guildId);
             this.releaseAllocation(instanceId, payload.guildId);
         }
+        this.scheduleInstancesBroadcast(payload.guildId);
     }
 
     private handleInteractionComplete(
@@ -794,6 +829,350 @@ export class MultiInstanceService {
         return ack.ok;
     }
 
+    public getMainInstanceId(): string {
+        return this.config.id;
+    }
+
+    public hasSecondaryInstance(instanceId: string): boolean {
+        return this.instances.has(instanceId);
+    }
+
+    private hasWebListeners(guildId: Snowflake): boolean {
+        if (!settings.features.web.enabled) return false;
+        const room = this.io.sockets?.adapter?.rooms?.get(
+            getGuildWebRoom(guildId),
+        );
+        return Boolean(room && room.size > 0);
+    }
+
+    public scheduleInstancesBroadcast(guildId: Snowflake): void {
+        if (!this.hasWebListeners(guildId)) return;
+        if (this.instancesBroadcastTimers.has(guildId)) return;
+        const timer = setTimeout((): void => {
+            this.instancesBroadcastTimers.delete(guildId);
+            if (!this.hasWebListeners(guildId)) return;
+            void this.getGuildInstances(guildId)
+                .then((info): void => {
+                    this.io
+                        .to(getGuildWebRoom(guildId))
+                        .emit('instancesUpdate', info.instances);
+                })
+                .catch((): void => undefined);
+        }, 150);
+        timer.unref?.();
+        this.instancesBroadcastTimers.set(guildId, timer);
+    }
+
+    private scheduleInstancesBroadcastForGuilds(guildIds: Snowflake[]): void {
+        for (const guildId of guildIds) {
+            this.scheduleInstancesBroadcast(guildId);
+        }
+    }
+
+    private handleWebPlaybackEvent(
+        instanceId: string,
+        payload: WebPlaybackEventPayload,
+    ): void {
+        if (!settings.features.web.enabled) return;
+        if (!payload?.guildId || !payload.event) return;
+        if (!shouldSecondaryForwardWebEvent(payload.event)) return;
+        const room = isGuildWideWebEvent(payload.event)
+            ? getGuildWebRoom(payload.guildId)
+            : getPlayerWebRoom(payload.guildId, instanceId);
+        this.io.to(room).emit(payload.event, ...(payload.args ?? []));
+        if (isSummaryChangingWebEvent(payload.event)) {
+            this.scheduleInstancesBroadcast(payload.guildId);
+        }
+    }
+
+    private fetchSecondaryGuildSummaries(
+        entry: RegisteredInstance,
+        guildIds: Snowflake[],
+    ): Promise<Record<Snowflake, WebGuildSummaryEntry>> {
+        return new Promise<Record<Snowflake, WebGuildSummaryEntry>>(
+            (resolve): void => {
+                const timer = setTimeout((): void => resolve({}), 2500);
+                const req: WebGuildSummaryRequest = { guildIds };
+                entry.socket.emit(
+                    'web:guildSummaries',
+                    req,
+                    (res?: WebGuildSummaryResponse): void => {
+                        clearTimeout(timer);
+                        resolve(res?.summaries ?? {});
+                    },
+                );
+            },
+        );
+    }
+
+    private buildMainGuildSummary(guildId: Snowflake): WebGuildInstanceSummary {
+        const summary = getLocalGuildPlaybackSummary(this.client, guildId);
+        return {
+            instanceId: this.config.id,
+            botUserId: this.client.user?.id ?? null,
+            botTag: this.client.user?.tag ?? 'Main',
+            role: 'main',
+            ...summary,
+        };
+    }
+
+    private buildSecondaryGuildSummary(
+        entry: RegisteredInstance,
+        guildId: Snowflake,
+        remote?: WebGuildSummaryEntry,
+    ): WebGuildInstanceSummary {
+        const cachedChannelId = entry.voiceChannels.get(guildId) ?? null;
+        const channelId = remote?.channelId ?? cachedChannelId;
+        const guild = this.client.guilds.cache.get(guildId);
+        const channelName =
+            remote?.channelName ??
+            (channelId
+                ? (guild?.channels.cache.get(channelId)?.name ?? null)
+                : null);
+        return {
+            instanceId: entry.instanceId,
+            botUserId: entry.botUserId,
+            botTag: entry.botTag,
+            role: 'secondary',
+            idle: remote ? remote.idle : true,
+            track: remote ? remote.track : '',
+            channelId,
+            channelName,
+        };
+    }
+
+    public async getMultiGuildSummaries(
+        guildIds: Snowflake[],
+    ): Promise<Map<Snowflake, WebGuildInstanceSummary[]>> {
+        const result = new Map<Snowflake, WebGuildInstanceSummary[]>();
+        for (const guildId of guildIds) {
+            result.set(guildId, [this.buildMainGuildSummary(guildId)]);
+        }
+
+        const secondaryFetches = [...this.instances.values()]
+            .map((entry): { entry: RegisteredInstance; matched: Snowflake[] } => ({
+                entry,
+                matched: guildIds.filter((id): boolean =>
+                    entry.guildIds.has(id),
+                ),
+            }))
+            .filter((item): boolean => item.matched.length > 0);
+
+        const resolved = await Promise.all(
+            secondaryFetches.map(
+                async (
+                    item,
+                ): Promise<{
+                    entry: RegisteredInstance;
+                    matched: Snowflake[];
+                    summaries: Record<Snowflake, WebGuildSummaryEntry>;
+                }> => ({
+                    ...item,
+                    summaries: await this.fetchSecondaryGuildSummaries(
+                        item.entry,
+                        item.matched,
+                    ),
+                }),
+            ),
+        );
+
+        for (const { entry, matched, summaries } of resolved) {
+            for (const guildId of matched) {
+                result
+                    .get(guildId)
+                    ?.push(
+                        this.buildSecondaryGuildSummary(
+                            entry,
+                            guildId,
+                            summaries[guildId],
+                        ),
+                    );
+            }
+        }
+        return result;
+    }
+
+    private pickRecommendedInstanceId(
+        guildId: Snowflake,
+        instances: WebGuildInstanceSummary[],
+        userId?: Snowflake,
+    ): string {
+        if (userId) {
+            const userChannelId =
+                this.client.guilds.cache
+                    .get(guildId)
+                    ?.voiceStates.cache.get(userId)?.channelId ?? null;
+            if (userChannelId) {
+                const inUserChannel = instances.find(
+                    (inst): boolean => inst.channelId === userChannelId,
+                );
+                if (inUserChannel) return inUserChannel.instanceId;
+            }
+        }
+        const playing = instances.find((inst): boolean => !inst.idle);
+        if (playing) return playing.instanceId;
+        const connected = instances.find(
+            (inst): boolean => inst.channelId !== null,
+        );
+        if (connected) return connected.instanceId;
+        return this.config.id;
+    }
+
+    public async getGuildInstances(
+        guildId: Snowflake,
+        userId?: Snowflake,
+    ): Promise<WebInstancesResponse> {
+        const map = await this.getMultiGuildSummaries([guildId]);
+        const instances = map.get(guildId) ?? [
+            this.buildMainGuildSummary(guildId),
+        ];
+        return {
+            instances,
+            recommendedInstanceId: this.pickRecommendedInstanceId(
+                guildId,
+                instances,
+                userId,
+            ),
+        };
+    }
+
+    public requestSecondaryPlayer(
+        instanceId: string,
+        guildId: Snowflake,
+    ): Promise<WebPlayerResponse> {
+        const target = this.instances.get(instanceId);
+        if (!target) {
+            return Promise.resolve({
+                ok: false,
+                player: null,
+                error: 'Instance not connected',
+            });
+        }
+        return new Promise<WebPlayerResponse>((resolve): void => {
+            const timer = setTimeout((): void => {
+                resolve({
+                    ok: false,
+                    player: null,
+                    error: 'Timed out fetching secondary player state',
+                });
+            }, 5000);
+            const req: WebPlayerRequest = { guildId };
+            target.socket.emit(
+                'web:requestPlayer',
+                req,
+                (res?: WebPlayerResponse): void => {
+                    clearTimeout(timer);
+                    resolve(res ?? { ok: false, player: null });
+                },
+            );
+        });
+    }
+
+    public dispatchWebUpdate(
+        instanceId: string,
+        req: WebUpdateRequest,
+    ): Promise<WebUpdateResponse> {
+        const target = this.instances.get(instanceId);
+        if (!target) {
+            return Promise.resolve({ status: 'error-inactive-session' });
+        }
+        return new Promise<WebUpdateResponse>((resolve): void => {
+            const timer = setTimeout((): void => {
+                resolve({ status: 'error-generic' });
+            }, this.config.requestTimeoutMs);
+            target.socket.emit(
+                'web:update',
+                req,
+                (res?: WebUpdateResponse): void => {
+                    clearTimeout(timer);
+                    resolve(res ?? { status: 'error-generic' });
+                },
+            );
+        });
+    }
+
+    private async tryPreferredWebInstance(
+        guild: Guild,
+        voiceChannelId: Snowflake,
+        preferredInstanceId: string,
+        allocationId: Snowflake,
+    ): Promise<string | null> {
+        if (preferredInstanceId === this.config.id) {
+            const channel = guild.channels.cache.get(voiceChannelId);
+            const mainUserId = this.client.user?.id;
+            if (
+                mainUserId &&
+                !this.isMainOccupiedInGuild(guild.id) &&
+                canBotConnectToChannel(channel, mainUserId)
+            ) {
+                return this.config.id;
+            }
+            return null;
+        }
+        const entry = this.instances.get(preferredInstanceId);
+        if (!entry || !this.isSecondaryCandidateFree(preferredInstanceId, guild.id)) {
+            return null;
+        }
+        const canConnect = await this.canInstanceConnect(
+            entry,
+            guild,
+            voiceChannelId,
+        );
+        if (
+            !canConnect ||
+            !this.isSecondaryCandidateFree(preferredInstanceId, guild.id)
+        ) {
+            return null;
+        }
+        this.reserveAllocation(
+            preferredInstanceId,
+            guild.id,
+            voiceChannelId,
+            allocationId,
+        );
+        return preferredInstanceId;
+    }
+
+    public async resolveWebAddInstance(
+        guild: Guild,
+        userVoiceChannelId: Snowflake,
+        preferredInstanceId?: string,
+    ): Promise<{ instanceId: string; allocationId: Snowflake } | null> {
+        const existingOwner = this.findInstanceInVoiceChannel(
+            guild.id,
+            userVoiceChannelId,
+        );
+        if (existingOwner) {
+            return { instanceId: existingOwner, allocationId: '' };
+        }
+        const allocationId = `web:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        if (preferredInstanceId) {
+            const preferred = await this.tryPreferredWebInstance(
+                guild,
+                userVoiceChannelId,
+                preferredInstanceId,
+                allocationId,
+            );
+            if (preferred) return { instanceId: preferred, allocationId };
+        }
+        const free = await this.findFreeInstanceForVoiceChannel(
+            guild,
+            userVoiceChannelId,
+            allocationId,
+        );
+        if (!free) return null;
+        return { instanceId: free, allocationId };
+    }
+
+    public releaseWebAllocation(
+        instanceId: string,
+        guildId: Snowflake,
+        allocationId: Snowflake,
+    ): void {
+        if (!allocationId) return;
+        this.releaseAllocationForInteraction(instanceId, guildId, allocationId);
+    }
+
     public broadcastSmartQueueUpdate(
         guildId: Snowflake,
         enabled: boolean,
@@ -845,6 +1224,10 @@ export class MultiInstanceService {
 
     public destroy(): void {
         clearInterval(this.cleanupTimer);
+        for (const timer of this.instancesBroadcastTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.instancesBroadcastTimers.clear();
         for (const entry of this.instances.values()) {
             entry.socket.disconnect(true);
         }

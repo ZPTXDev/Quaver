@@ -620,4 +620,240 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
 
         expect(await worker2.waitUntilReady(1000)).toBe(true);
     });
+
+    it('supports multi-instance web discovery, secondary player proxy, room-isolated events, and add routing', async () => {
+        testSettings.features.web.enabled = true;
+        const fullVoicePerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
+        ];
+        const vc1 = {
+            ...makeVoiceChannel('vc-1', {
+                'bot-main': fullVoicePerms,
+                'bot-2': fullVoicePerms,
+            }),
+            name: 'Music 1',
+        };
+        const vc2 = {
+            ...makeVoiceChannel('vc-2', {
+                'bot-main': fullVoicePerms,
+                'bot-2': fullVoicePerms,
+            }),
+            name: 'Music 2',
+        };
+        const vc3 = {
+            ...makeVoiceChannel('vc-3', {
+                'bot-main': fullVoicePerms,
+                'bot-2': fullVoicePerms,
+            }),
+            name: 'Music 3',
+        };
+
+        const mainGuild: any = {
+            id: 'g-1',
+            channels: {
+                cache: new Map<string, any>([
+                    ['vc-1', vc1],
+                    ['vc-2', vc2],
+                    ['vc-3', vc3],
+                ]),
+            },
+            voiceStates: {
+                cache: new Map<string, any>([
+                    ['u-in-vc2', { channelId: 'vc-2' }],
+                    ['u-in-vc1', { channelId: 'vc-1' }],
+                ]),
+            },
+            members: {
+                cache: new Map<string, any>([
+                    ['bot-main', { id: 'bot-main', voice: { channelId: 'vc-1', channel: vc1 } }],
+                    ['bot-2', { id: 'bot-2', voice: { channelId: 'vc-2', channel: vc2 } }],
+                ]),
+                me: { id: 'bot-main', voice: { channelId: 'vc-1', channel: vc1 } },
+            },
+        };
+        const mainPlayer: any = {
+            voice: { channelId: 'vc-1' },
+            queue: {
+                current: { info: { title: 'Main Track', length: 180000 }, requesterId: 'u-1' },
+                tracks: [],
+                loop: { type: 0 },
+                channel: { name: 'music-1' },
+            },
+            volume: 100,
+            memory: { shuffle: false, bassboost: false, nightcore: false, skip: null },
+            paused: false,
+            playing: true,
+            position: 5000,
+            timeout: { standard: null, pause: null, end: 0 },
+            sessionLogs: [],
+        };
+        const mainClient = createMockClient({
+            botId: 'bot-main',
+            botTag: 'QuaverMain#0001',
+            guilds: new Map([['g-1', mainGuild]]),
+            players: new Map([['g-1', mainPlayer]]),
+        });
+        const service = new MultiInstanceService(ioServer, mainClient, {
+            id: 'main',
+            secret: SECRET,
+            namespace: '/multi-instance',
+        });
+        services.push(service);
+
+        const sec2Guild: any = {
+            id: 'g-1',
+            channels: { cache: new Map<string, any>([['vc-2', vc2]]) },
+            members: {
+                cache: new Map(),
+                me: { id: 'bot-2', voice: { channelId: 'vc-2', channel: vc2 } },
+            },
+        };
+        const sec2Player: any = {
+            voice: { channelId: 'vc-2' },
+            queue: {
+                current: { info: { title: 'Secondary Track', length: 240000 }, requesterId: 'u-2' },
+                tracks: [],
+                loop: { type: 1 },
+                channel: { name: 'music-2' },
+            },
+            volume: 75,
+            memory: { shuffle: true, bassboost: false, nightcore: true, skip: null },
+            paused: false,
+            playing: true,
+            position: 12000,
+            timeout: { standard: null, pause: null, end: 0 },
+            sessionLogs: [],
+        };
+        const sec2PlayersMap = new Map<string, any>([['g-1', sec2Player]]);
+        const sec2Client = createMockClient({
+            botId: 'bot-2',
+            botTag: 'Quaver2#0002',
+            guilds: new Map([['g-1', sec2Guild]]),
+            players: sec2PlayersMap,
+        });
+        sec2Client.music.players.fetch = vi.fn(async (id: string) =>
+            sec2PlayersMap.get(id),
+        );
+
+        const worker2 = new MultiInstanceWorker(sec2Client, {
+            id: 'instance-2',
+            secret: SECRET,
+            mainUrl: baseUrl,
+            namespace: '/multi-instance',
+        });
+        workers.push(worker2);
+        worker2.connect();
+        await waitFor(() => worker2.isReady);
+
+        const instancesForVc2User = await service.getGuildInstances(
+            'g-1',
+            'u-in-vc2',
+        );
+        expect(instancesForVc2User.recommendedInstanceId).toBe('instance-2');
+        expect(instancesForVc2User.instances).toHaveLength(2);
+        expect(
+            instancesForVc2User.instances.find(
+                (i) => i.instanceId === 'instance-2',
+            ),
+        ).toMatchObject({
+            botUserId: 'bot-2',
+            botTag: 'Quaver2#0002',
+            role: 'secondary',
+            idle: false,
+            track: 'Secondary Track',
+            channelId: 'vc-2',
+            channelName: 'Music 2',
+        });
+
+        const instancesForVc1User = await service.getGuildInstances(
+            'g-1',
+            'u-in-vc1',
+        );
+        expect(instancesForVc1User.recommendedInstanceId).toBe('main');
+
+        const remotePlayerRes = await service.requestSecondaryPlayer(
+            'instance-2',
+            'g-1',
+        );
+        expect(remotePlayerRes.ok).toBe(true);
+        expect(remotePlayerRes.player).toMatchObject({
+            instanceId: 'instance-2',
+            botUserId: 'bot-2',
+            volume: 75,
+            loop: 1,
+            shuffle: true,
+            channel: 'Music 2',
+        });
+
+        const addInVc2 = await service.resolveWebAddInstance(
+            mainGuild,
+            'vc-2',
+            'main',
+        );
+        expect(addInVc2?.instanceId).toBe('instance-2');
+
+        const addInVc3AllBusy = await service.resolveWebAddInstance(
+            mainGuild,
+            'vc-3',
+        );
+        expect(addInVc3AllBusy).toBeNull();
+
+        ioServer.on('connection', (sock) => {
+            const target = sock.handshake.auth?.room as string | undefined;
+            if (target) {
+                sock.join('guild:g-1');
+                sock.join(target);
+            }
+        });
+
+        const mainViewer = createClientSocket(baseUrl, {
+            auth: { room: 'guild:g-1:main' },
+        });
+        const secViewer = createClientSocket(baseUrl, {
+            auth: { room: 'guild:g-1:instance-2' },
+        });
+        try {
+            const mainPauseEvents: boolean[] = [];
+            const secPauseEvents: boolean[] = [];
+            const mainStayEvents: unknown[] = [];
+            const secStayEvents: unknown[] = [];
+            mainViewer.on('pauseUpdate', (v: boolean) => mainPauseEvents.push(v));
+            secViewer.on('pauseUpdate', (v: boolean) => secPauseEvents.push(v));
+            mainViewer.on('stayFeatureUpdate', (v: unknown) =>
+                mainStayEvents.push(v),
+            );
+            secViewer.on('stayFeatureUpdate', (v: unknown) =>
+                secStayEvents.push(v),
+            );
+
+            await waitFor(
+                () =>
+                    (ioServer.sockets.adapter.rooms.get('guild:g-1:main')?.size ??
+                        0) === 1 &&
+                    (ioServer.sockets.adapter.rooms.get('guild:g-1:instance-2')
+                        ?.size ?? 0) === 1,
+            );
+
+            worker2.forwardWebUpdate('g-1', 'pauseUpdate', [true]);
+            worker2.forwardWebUpdate('g-1', 'stayFeatureUpdate', [
+                { enabled: true },
+            ]);
+
+            await waitFor(
+                () =>
+                    secPauseEvents.length === 1 &&
+                    mainStayEvents.length === 1 &&
+                    secStayEvents.length === 1,
+            );
+            expect(secPauseEvents).toEqual([true]);
+            expect(mainPauseEvents).toEqual([]);
+            expect(mainStayEvents).toEqual([{ enabled: true }]);
+            expect(secStayEvents).toEqual([{ enabled: true }]);
+        } finally {
+            mainViewer.disconnect();
+            secViewer.disconnect();
+        }
+    });
 });

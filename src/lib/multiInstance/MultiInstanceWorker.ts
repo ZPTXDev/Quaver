@@ -21,7 +21,19 @@ import type {
     PermissionCheckResponse,
     SerializedInteraction,
     SmartQueueSyncPayload,
+    WebGuildSummaryRequest,
+    WebGuildSummaryResponse,
+    WebPlaybackEventPayload,
+    WebPlayerRequest,
+    WebPlayerResponse,
+    WebUpdateRequest,
+    WebUpdateResponse,
 } from './types';
+import {
+    getLocalGuildPlaybackSummary,
+    serializeWebPlayerState,
+    shouldSecondaryForwardWebEvent,
+} from './webHelpers';
 
 export interface MultiInstanceWorkerConfig {
     id: string;
@@ -167,6 +179,38 @@ export class MultiInstanceWorker {
                 }
             },
         );
+
+        socket.on(
+            'web:requestPlayer',
+            async (
+                req: WebPlayerRequest,
+                ack?: (res: WebPlayerResponse) => void,
+            ): Promise<void> => {
+                const res = await this.handleWebRequestPlayer(req);
+                ack?.(res);
+            },
+        );
+
+        socket.on(
+            'web:guildSummaries',
+            (
+                req: WebGuildSummaryRequest,
+                ack?: (res: WebGuildSummaryResponse) => void,
+            ): void => {
+                ack?.(this.handleWebGuildSummaries(req));
+            },
+        );
+
+        socket.on(
+            'web:update',
+            async (
+                req: WebUpdateRequest,
+                ack?: (res: WebUpdateResponse) => void,
+            ): Promise<void> => {
+                const res = await this.handleWebUpdate(req);
+                ack?.(res);
+            },
+        );
     }
 
     public sendRegistration(): void {
@@ -237,6 +281,76 @@ export class MultiInstanceWorker {
         if (!this.socket || !this.connected) return;
         const payload: InstanceVoiceUpdate = { guildId, channelId };
         this.socket.emit('instance:voiceUpdate', payload);
+    }
+
+    public forwardWebUpdate(
+        guildId: Snowflake,
+        event: string,
+        args: unknown[],
+    ): void {
+        if (!this.socket || !this.connected || !this.registered) return;
+        if (!shouldSecondaryForwardWebEvent(event)) return;
+        const payload: WebPlaybackEventPayload = { guildId, event, args };
+        this.socket.emit('web:playbackEvent', payload);
+    }
+
+    private async handleWebRequestPlayer(
+        req: WebPlayerRequest,
+    ): Promise<WebPlayerResponse> {
+        try {
+            const player = await this.client.music?.players.fetch(req.guildId);
+            return {
+                ok: true,
+                player: serializeWebPlayerState(
+                    this.client,
+                    req.guildId,
+                    player,
+                    this.config.id,
+                ),
+            };
+        } catch (error) {
+            return {
+                ok: false,
+                player: null,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+
+    private handleWebGuildSummaries(
+        req: WebGuildSummaryRequest,
+    ): WebGuildSummaryResponse {
+        const summaries: WebGuildSummaryResponse['summaries'] = {};
+        for (const guildId of req.guildIds ?? []) {
+            if (!this.client.guilds.cache.has(guildId)) continue;
+            summaries[guildId] = getLocalGuildPlaybackSummary(
+                this.client,
+                guildId,
+            );
+        }
+        return { summaries };
+    }
+
+    private async handleWebUpdate(
+        req: WebUpdateRequest,
+    ): Promise<WebUpdateResponse> {
+        try {
+            const { executeWebUpdateForClient } = await import(
+                '#src/events/web/update'
+            );
+            return await executeWebUpdateForClient(
+                this.client,
+                req.guildId,
+                req.user,
+                req.item,
+            );
+        } catch (error) {
+            logger.error({
+                message: `Failed handling remote web update for guild ${req.guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                label: 'MultiInstance',
+            });
+            return { status: 'error-generic' };
+        }
     }
 
     public reportGuildChange(guildId: Snowflake, joined: boolean): void {

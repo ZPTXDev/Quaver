@@ -1,3 +1,4 @@
+import { getGuildWebRoom, getPlayerWebRoom } from '#src/lib/multiInstance';
 import type { APIGuild, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
 
@@ -5,10 +6,15 @@ export default {
     name: 'join',
     once: false,
     async execute(
-        socket: Socket & { focused: Snowflake; guilds: APIGuild[] },
+        socket: Socket & {
+            focused?: Snowflake;
+            focusedInstance?: string;
+            guilds: APIGuild[];
+        },
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         callback: (cb: Record<string, any>) => void,
         guildId: Snowflake,
+        instanceId?: string,
     ): Promise<void> {
         const { client } = await import('#src/main');
         if (!socket.guilds?.find((guild): boolean => guild.id === guildId)) {
@@ -17,9 +23,26 @@ export default {
         if (!client.guilds.cache.get(guildId)) {
             return callback({ status: 'error-generic' });
         }
-        if (socket.focused) socket.leave(`guild:${socket.focused}`);
+        const mainId =
+            client.multiInstanceService?.getMainInstanceId() ?? 'main';
+        const targetInstanceId =
+            instanceId &&
+            (instanceId === mainId ||
+                client.multiInstanceService?.hasSecondaryInstance(instanceId))
+                ? instanceId
+                : mainId;
+        if (socket.focused) {
+            socket.leave(getGuildWebRoom(socket.focused));
+            if (socket.focusedInstance) {
+                socket.leave(
+                    getPlayerWebRoom(socket.focused, socket.focusedInstance),
+                );
+            }
+        }
         socket.focused = guildId;
-        socket.join(`guild:${guildId}`);
-        return callback({ status: 'success' });
+        socket.focusedInstance = targetInstanceId;
+        socket.join(getGuildWebRoom(guildId));
+        socket.join(getPlayerWebRoom(guildId, targetInstanceId));
+        return callback({ status: 'success', instanceId: targetInstanceId });
     },
 };

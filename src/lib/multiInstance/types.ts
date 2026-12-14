@@ -193,3 +193,65 @@ export interface InstanceStatusInfo {
     guildCount: number;
     activeSessions: number;
 }
+
+export interface WebGuildSummaryEntry {
+    idle: boolean;
+    track: string;
+    channelId: Snowflake | null;
+    channelName: string | null;
+}
+
+export interface WebGuildInstanceSummary extends WebGuildSummaryEntry {
+    instanceId: string;
+    botUserId: Snowflake | null;
+    botTag: string;
+    role: MultiInstanceRole;
+}
+
+export interface WebInstancesResponse {
+    instances: WebGuildInstanceSummary[];
+    recommendedInstanceId: string;
+}
+
+export interface WebPlayerRequest {
+    guildId: Snowflake;
+}
+
+export interface WebPlayerResponse {
+    ok: boolean;
+    player: Record<string, unknown> | null;
+    error?: string;
+}
+
+export interface WebUpdateItemPayload {
+    type: string;
+    value?: unknown;
+}
+
+export interface WebUpdateRequest {
+    guildId: Snowflake;
+    user: {
+        id: Snowflake;
+        username: string;
+    };
+    item: WebUpdateItemPayload;
+}
+
+export interface WebUpdateResponse {
+    status: string;
+    instanceId?: string;
+}
+
+export interface WebGuildSummaryRequest {
+    guildIds: Snowflake[];
+}
+
+export interface WebGuildSummaryResponse {
+    summaries: Record<Snowflake, WebGuildSummaryEntry>;
+}
+
+export interface WebPlaybackEventPayload {
+    guildId: Snowflake;
+    event: string;
+    args: unknown[];
+}

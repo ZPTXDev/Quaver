@@ -4,6 +4,7 @@ import { QuaverGuild } from '#src/lib/guild';
 // no setEvent call as this event isn't emitted by discord.js
 export default new EventHandler().setExecute(async function (): Promise<void> {
     const { client } = await import('#src/main');
+    if (!client.music?.players) return;
     for (const player of client.music.players.cache.values()) {
         if (!player.queue?.current) continue;
         const user = player.client.users.cache.get(

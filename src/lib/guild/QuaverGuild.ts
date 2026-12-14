@@ -2,6 +2,12 @@ import { Response } from '#src/events/web/update';
 import type { QuaverClient, ReplyHandler } from '#src/lib';
 import { MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { getLocaleString, type LocaleKey } from '#src/lib/locales';
+import {
+    getGuildWebRoom,
+    getPlayerWebRoom,
+    isGuildWideWebEvent,
+    isSummaryChangingWebEvent,
+} from '#src/lib/multiInstance/webHelpers';
 import type { QuaverNode, QuaverPlayer } from '#src/lib/music';
 import { LavalinkWSClientState } from '#src/lib/music/lavalink';
 import type { QuaverChannels } from '#src/lib/util';
@@ -51,9 +57,24 @@ export class QuaverGuild<S extends Uninitialized | Initialized> {
     }
 
     sendWebUpdate(event: string, ...args: unknown[]): void {
-        if (this.client.multiInstanceWorker) return;
+        if (this.client.multiInstanceWorker) {
+            this.client.multiInstanceWorker.forwardWebUpdate(
+                this.guild.id,
+                event,
+                args,
+            );
+            return;
+        }
         if (!settings.features.web.enabled) return;
-        this.client.io.to(`guild:${this.guild.id}`).emit(event, ...args);
+        const mi = this.client.multiInstanceService;
+        const room =
+            mi && !isGuildWideWebEvent(event)
+                ? getPlayerWebRoom(this.guild.id, mi.getMainInstanceId())
+                : getGuildWebRoom(this.guild.id);
+        this.client.io.to(room).emit(event, ...args);
+        if (mi && isSummaryChangingWebEvent(event)) {
+            mi.scheduleInstancesBroadcast(this.guild.id);
+        }
     }
 
     async checkPlayerCompatibility(

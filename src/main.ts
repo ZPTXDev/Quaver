@@ -1202,7 +1202,7 @@ for await (const file of musicEventFiles) {
 }
 spinner.success();
 
-if (settings.features.web.enabled) {
+if (settings.features.web.enabled || isMultiInstanceSecondary) {
     setInterval((): boolean => client.emit('timer'), 500);
 }
 

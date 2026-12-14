@@ -6,3 +6,4 @@ export * from './RemoteDataHandler';
 export * from './RemoteInteraction';
 export * from './serialization';
 export * from './types';
+export * from './webHelpers';
