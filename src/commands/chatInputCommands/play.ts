@@ -76,16 +76,14 @@ export default new ChatInputCommandHandler()
         await interaction.replyHandler.deferReply();
         const query = interaction.options.getString('query');
         const insert = interaction.options.getBoolean('insert');
-        let tracks: QuaverSong[] = [],
-            msg = '',
-            extras = [];
+        let tracks: QuaverSong[];
+        let msg: string;
+        let extras: string[];
         let warningSent = false;
 
         // Helper function to search with timeout warning
         const searchWithWarning = async (q: string): Promise<Awaited<ReturnType<typeof searchTracks>>> => {
-            let warningTimeout: NodeJS.Timeout | null = null;
-
-            warningTimeout = setTimeout(async (): Promise<void> => {
+            const warningTimeout = setTimeout(async (): Promise<void> => {
                 if (!warningSent) {
                     warningSent = true;
                     await interaction.replyHandler.reply(
@@ -97,7 +95,7 @@ export default new ChatInputCommandHandler()
 
             const result = await searchTracks(interaction.client, guild, q);
 
-            if (warningTimeout) clearTimeout(warningTimeout);
+            clearTimeout(warningTimeout);
 
             // If we sent a warning and this is a large playlist, update the message
             if (warningSent && result.loadType === 'playlist' && result.data.tracks.length >= 100) {

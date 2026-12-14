@@ -65,7 +65,7 @@ export default {
                 if (compatible !== Response.Success)
                     return callback({ status: compatible });
                 const query = item.value;
-                let tracks = [];
+                let tracks: QuaverSong[];
                 const result = await searchTracks(client, guild, query);
                 switch (result.loadType) {
                     case 'playlist':
