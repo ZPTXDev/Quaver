@@ -1,7 +1,7 @@
 import { data } from '#src/lib/data';
-import { settings } from '#src/lib/util';
+import { settings } from '#src/lib/util/settings';
 import type { Guild } from 'discord.js';
-import { type WhitelistedFeatures, WhitelistStatus } from '.';
+import { type WhitelistedFeatures, WhitelistStatus } from './types';
 
 export class GuildFeatures {
     guild;

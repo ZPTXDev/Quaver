@@ -12,7 +12,7 @@ import {
     type QuaverSong,
     settings,
 } from '#src/lib/util';
-import { LoopType } from '@lavaclient/plugin-queue';
+import { LoopType } from '#src/lib/music';
 import { msToTime, msToTimeString } from '@zptxdev/zptx-lib';
 import {
     ActionRowBuilder,
@@ -31,7 +31,8 @@ export default {
     once: false,
     async execute(queue: QuaverQueue, track: QuaverSong): Promise<void> {
         const guild = await QuaverGuild.wrap(queue.player.guild);
-        queue.player.logSessionEvent('PLAY', null, `[${track.info.title}](${track.info.uri})`);
+        const showArtistForLog = (await guild.settings.get<boolean>('showartist')) ?? true;
+        queue.player.logSessionEvent('PLAY', null, getTrackMarkdownLocaleString(track, showArtistForLog));
         delete queue.player.memory.skip;
         // Record track start time for accurate playtime tracking
         queue.player.memory.trackStartTime = Date.now();
@@ -39,6 +40,7 @@ export default {
 
         // Check if this is an ad track
         const isAdTrack = queue.player.isAdTrack(track);
+        const isAutoplayTrack = queue.player.isAutoplayTrack(track);
 
         if (isAdTrack) {
             // Mark that an ad is currently playing
@@ -156,6 +158,8 @@ export default {
         );
         let format = (await guild.settings.get<string>('format')) ?? 'simple';
         if (!notify) format = 'off';
+
+        const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         const emoji =
             settings.emojis?.[
             track.info.sourceName as keyof typeof settings.emojis
@@ -168,9 +172,9 @@ export default {
                             new TextDisplayBuilder().setContent(
                                 `${guild.locale(
                                     'MUSIC.PLAYER.PLAYING.NOW.SIMPLE.TEXT',
-                                    getTrackMarkdownLocaleString(track),
+                                    getTrackMarkdownLocaleString(track, showArtist),
                                     durationString,
-                                )}\n${guild.locale('MUSIC.PLAYER.PLAYING.NOW.SIMPLE.SOURCE')}: ${emoji ? `${emoji} ` : ''}**${guild.locale(`MISC.SOURCES.${track.info.sourceName.toUpperCase()}` as LocaleKey)}** ─ ${guild.locale(
+                                )}\n${guild.locale('MUSIC.PLAYER.PLAYING.NOW.SIMPLE.SOURCE')}: ${emoji ? `${emoji} ` : ''}**${guild.locale(`MISC.SOURCES.${track.info.sourceName.toUpperCase()}` as LocaleKey)}** ─ ${isAutoplayTrack ? '**Auto-play**' : guild.locale(
                                     'MISC.ADDED_BY',
                                     track.requesterId,
                                 )}`,
@@ -203,10 +207,13 @@ export default {
                 );
                 break;
             case 'detailed': {
-                const { container, actionRows } = await buildNowPlayingMessage(guild, track);
-                await queue.player.sendMessage(
+                const { container, actionRows } = await buildNowPlayingMessage(guild, track, showArtist);
+                const message = await queue.player.sendMessage(
                     container.addActionRowComponents(...actionRows)
                 );
+                if (message) {
+                    queue.player.memory.currentNowPlayingMessageId = message.id;
+                }
                 break;
             }
         }
@@ -233,12 +240,9 @@ export default {
             let json;
             let lyrics: string | Error;
             try {
-                const response = await queue.player.client.music.rest.execute({
+                const response = await queue.player.node.rest.execute({
                     path: `/v4/sessions/${queue.player.api.session.id}/players/${guild.id}/track/lyrics`,
                     method: 'GET',
-                    headers: {
-                        Authorization: `Bearer ${settings.lavalink.password}`,
-                    },
                 });
                 json = (await response.json()) as LavaLyricsResponse;
                 lyrics = formatLavaLyricsResponse(json, queue.player);
@@ -300,8 +304,10 @@ export default {
 export async function buildNowPlayingMessage(
     guild: QuaverGuild<Initialized> & Guild,
     track: QuaverSong,
+    showArtist = true,
 ): Promise<{ container: ContainerBuilder; actionRows: ActionRowBuilder<ButtonBuilder>[] }> {
     const player = await guild.getPlayer();
+    const isAutoplayTrack = player.isAutoplayTrack(track);
     const duration = msToTime(track.info.length);
     let durationString = track.info.isStream
         ? '∞'
@@ -372,28 +378,39 @@ export async function buildNowPlayingMessage(
         );
     }
 
+    const trackDisplay = getTrackMarkdownLocaleString(track, showArtist);
+
+    // Build text display components
+    const textDisplayComponents = [
+        guild.builders.textDisplayLocale(
+            'MUSIC.PLAYER.PLAYING.NOW.DETAILED.TITLE',
+        ),
+        new TextDisplayBuilder().setContent(
+            `${guild.locale(
+                'MUSIC.PLAYER.PLAYING.NOW.DETAILED.TEXT',
+                trackDisplay,
+                durationString,
+            )}\n${guild.locale('MUSIC.PLAYER.PLAYING.NOW.DETAILED.SOURCE')}: ${emoji ? `${emoji} ` : ''}**${guild.locale(`MISC.SOURCES.${track.info.sourceName.toUpperCase()}` as LocaleKey)}** ─ ${isAutoplayTrack ? '**Auto-play**' : guild.locale(
+                'MISC.ADDED_BY',
+                track.requesterId,
+            )}`,
+        ),
+    ];
+
+    // Only show "Remaining:" counter if not in autoplay mode
+    if (!isAutoplayTrack) {
+        textDisplayComponents.push(
+            guild.builders.textDisplayLocale(
+                'MUSIC.PLAYER.PLAYING.NOW.DETAILED.REMAINING',
+                player.queue.tracks.length.toString(),
+            ),
+        );
+    }
+
     const container = new ContainerBuilder()
         .addSectionComponents(
             new SectionBuilder()
-                .addTextDisplayComponents(
-                    guild.builders.textDisplayLocale(
-                        'MUSIC.PLAYER.PLAYING.NOW.DETAILED.TITLE',
-                    ),
-                    new TextDisplayBuilder().setContent(
-                        `${guild.locale(
-                            'MUSIC.PLAYER.PLAYING.NOW.DETAILED.TEXT',
-                            `[${track.info.author} - ${track.info.title}](${track.info.uri})`,
-                            durationString,
-                        )}\n${guild.locale('MUSIC.PLAYER.PLAYING.NOW.DETAILED.SOURCE')}: ${emoji ? `${emoji} ` : ''}**${guild.locale(`MISC.SOURCES.${track.info.sourceName.toUpperCase()}` as LocaleKey)}** ─ ${guild.locale(
-                            'MISC.ADDED_BY',
-                            track.requesterId,
-                        )}`,
-                    ),
-                    guild.builders.textDisplayLocale(
-                        'MUSIC.PLAYER.PLAYING.NOW.DETAILED.REMAINING',
-                        player.queue.tracks.length.toString(),
-                    ),
-                )
+                .addTextDisplayComponents(...textDisplayComponents)
                 .setThumbnailAccessory(
                     new ThumbnailBuilder().setURL(
                         track.info.artworkUrl ??

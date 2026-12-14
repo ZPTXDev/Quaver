@@ -1,19 +1,34 @@
 import type { QuaverClient } from '#src/lib';
-import { Node } from 'lavaclient';
-import { QuaverPlayerManager } from '.';
+import type { QuaverSong } from '#src/lib/util';
+import {
+    LavalinkNode,
+    type NodeEvents,
+    type NodeOptions,
+    type TrackEndReason,
+} from './lavalink';
+import { QuaverPlayerManager } from './QuaverPlayerManager';
+import type { QuaverQueue } from './QuaverQueue';
 
-export class QuaverNode extends Node {
-    declare readonly client: QuaverClient;
+export interface QuaverNodeEvents extends NodeEvents {
+    queueTrackStart: (queue: QuaverQueue, track: QuaverSong) => void;
+    queueTrackEnd: (
+        queue: QuaverQueue,
+        track: QuaverSong,
+        reason: TrackEndReason,
+    ) => void;
+    queueFinish: (queue: QuaverQueue) => void;
+}
+
+export class QuaverNode extends LavalinkNode<QuaverNodeEvents> {
+    readonly client: QuaverClient;
     declare readonly players: QuaverPlayerManager<this>;
 
-    constructor(
-        options: ConstructorParameters<typeof Node>[0],
-        client: QuaverClient,
-    ) {
+    constructor(options: NodeOptions, client: QuaverClient) {
         super(options);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (this as any).client = client;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (this as any).players = new QuaverPlayerManager(this);
+        this.client = client;
+    }
+
+    protected override createPlayerManager(): QuaverPlayerManager<this> {
+        return new QuaverPlayerManager(this);
     }
 }
