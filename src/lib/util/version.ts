@@ -34,7 +34,7 @@ export async function loadVersion(): Promise<void> {
         version = { version: v, buildTime, official: true };
     }
 
-    let pkgVersion = null;
+    let pkgVersion: string;
     try {
         const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
         pkgVersion = pkg.version;

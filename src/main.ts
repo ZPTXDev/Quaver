@@ -219,15 +219,12 @@ if (settings.features.web.enabled) {
 
             for (const feature of featuresList) {
                 const status = await guild.features.checkWhitelisted(feature);
-                let usesPremiumStore = false;
-                if (feature === 'premium') {
-                    usesPremiumStore = true;
-                } else {
-                    usesPremiumStore = !!(
+                const usesPremiumStore =
+                    feature === 'premium' ||
+                    !!(
                         settings.premiumEnabled &&
                         settings.features[feature].premium
                     );
-                }
                 const featureStore = usesPremiumStore
                     ? 'premium'
                     : `${feature}.whitelisted`;
