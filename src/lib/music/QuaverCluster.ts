@@ -74,6 +74,16 @@ export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
             node.on('trackException', (player, data): void => {
                 this.emit('trackException', player, data);
             });
+            node.onSessionNotFound = (
+                player,
+                deadSessionId,
+            ): Promise<boolean> =>
+                this.handlePlayerSessionNotFound(
+                    nodeId,
+                    node,
+                    player as QuaverPlayer<QuaverNode>,
+                    deadSessionId,
+                );
 
             // Handle WebSocket connection errors to prevent crashes
             // These are connection-level errors (ECONNREFUSED, etc), not player errors
@@ -272,9 +282,7 @@ export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
                 message: `Cannot migrate player for guild ${guildId}: no voice state available`,
                 label: 'Lavalink',
             });
-            if (sourceNode !== targetNode) {
-                sourceNode.players.cache.delete(guildId);
-            }
+            sourceNode.players.cache.delete(guildId);
             this.players.deleteNodeForGuild(guildId);
             return false;
         }
@@ -344,7 +352,12 @@ export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
         } catch (error) {
             player.queue.suppressNextTrackStart = false;
             player.node = oldNode;
-            player.api = oldApi;
+            if (
+                sourceNode !== targetNode ||
+                oldApi.session?.id === targetSession.id
+            ) {
+                player.api = oldApi;
+            }
             if (sourceNode !== targetNode) {
                 targetNode.players.cache.delete(guildId);
                 sourceNode.players.cache.set(guildId, player);
@@ -384,6 +397,104 @@ export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
         return true;
     }
 
+    private getMigrationCandidates(
+        guild: QuaverPlayer<QuaverNode>['guild'],
+        failedNodeId: string,
+        failedNode: QuaverNode,
+    ): Array<{ nodeId: string; node: QuaverNode }> {
+        const voiceChannel = guild.members.me?.voice?.channel;
+        const region = voiceChannel?.rtcRegion ?? null;
+        const regionPrefix = region
+            ? null
+            : this.players.getRegionPrefixForGuild(guild.id);
+        const preferredNode = this.getNodeForRegion(
+            region,
+            regionPrefix,
+            failedNodeId,
+        );
+
+        const candidates: Array<{ nodeId: string; node: QuaverNode }> = [];
+        const seenIds = new Set<string>([failedNodeId]);
+
+        if (
+            preferredNode &&
+            preferredNode !== failedNode &&
+            this.isNodeReady(preferredNode)
+        ) {
+            const preferredId = this.getNodeId(preferredNode);
+            if (preferredId && !seenIds.has(preferredId)) {
+                seenIds.add(preferredId);
+                candidates.push({
+                    nodeId: preferredId,
+                    node: preferredNode,
+                });
+            }
+        }
+
+        const remainingReady: Array<{
+            nodeId: string;
+            node: QuaverNode;
+            penalty: number;
+        }> = [];
+        for (const [id, node] of this.nodes.entries()) {
+            if (seenIds.has(id) || !this.isNodeReady(node)) continue;
+            remainingReady.push({
+                nodeId: id,
+                node,
+                penalty: Penalties.calculate(node),
+            });
+        }
+        remainingReady.sort((a, b): number => a.penalty - b.penalty);
+        for (const entry of remainingReady) {
+            candidates.push({ nodeId: entry.nodeId, node: entry.node });
+        }
+
+        return candidates;
+    }
+
+    private async handlePlayerSessionNotFound(
+        failedNodeId: string,
+        failedNode: QuaverNode,
+        player: QuaverPlayer<QuaverNode>,
+        deadSessionId: string,
+    ): Promise<boolean> {
+        logger.warn({
+            message: `Session '${deadSessionId}' not found on node ${failedNodeId} for guild ${player.id}; invalidating session and attempting failover`,
+            label: 'Lavalink',
+        });
+        failedNode.ws.invalidateSession(deadSessionId);
+
+        if (this.nodes.size <= 1) {
+            return false;
+        }
+
+        const guild = player.guild ?? this.client.guilds.cache.get(player.id);
+        if (!guild) {
+            return false;
+        }
+
+        const candidates = this.getMigrationCandidates(
+            guild,
+            failedNodeId,
+            failedNode,
+        );
+        const shouldNotify = Boolean(player.playing || player.paused);
+        for (const candidate of candidates) {
+            const ok = await this.transferPlayerToNode(
+                player,
+                failedNodeId,
+                failedNode,
+                candidate.nodeId,
+                candidate.node,
+                shouldNotify,
+            );
+            if (ok) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Migrate active players from a failed node to other available nodes
      */
@@ -419,52 +530,11 @@ export class QuaverCluster extends TypedEventEmitter<QuaverNodeEvents> {
                         continue;
                     }
 
-                    const voiceChannel = guild.members.me?.voice?.channel;
-                    const region = voiceChannel?.rtcRegion ?? null;
-                    const regionPrefix = region
-                        ? null
-                        : this.players.getRegionPrefixForGuild(guild.id);
-                    const preferredNode = this.getNodeForRegion(
-                        region,
-                        regionPrefix,
+                    const candidates = this.getMigrationCandidates(
+                        guild,
                         failedNodeId,
+                        failedNode,
                     );
-
-                    const candidates: Array<{ nodeId: string; node: QuaverNode }> = [];
-                    const seenIds = new Set<string>([failedNodeId]);
-
-                    if (
-                        preferredNode &&
-                        preferredNode !== failedNode &&
-                        this.isNodeReady(preferredNode)
-                    ) {
-                        const preferredId = this.getNodeId(preferredNode);
-                        if (preferredId && !seenIds.has(preferredId)) {
-                            seenIds.add(preferredId);
-                            candidates.push({
-                                nodeId: preferredId,
-                                node: preferredNode,
-                            });
-                        }
-                    }
-
-                    const remainingReady: Array<{
-                        nodeId: string;
-                        node: QuaverNode;
-                        penalty: number;
-                    }> = [];
-                    for (const [id, node] of this.nodes.entries()) {
-                        if (seenIds.has(id) || !this.isNodeReady(node)) continue;
-                        remainingReady.push({
-                            nodeId: id,
-                            node,
-                            penalty: Penalties.calculate(node),
-                        });
-                    }
-                    remainingReady.sort((a, b): number => a.penalty - b.penalty);
-                    for (const entry of remainingReady) {
-                        candidates.push({ nodeId: entry.nodeId, node: entry.node });
-                    }
 
                     if (candidates.length === 0) {
                         logger.warn({

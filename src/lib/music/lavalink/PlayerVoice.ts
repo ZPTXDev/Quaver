@@ -1,5 +1,5 @@
 import type { LavalinkPlayer } from './LavalinkPlayer';
-import type { PlayerAPI } from './LavalinkRest';
+import { isSessionNotFoundError, type PlayerAPI } from './LavalinkRest';
 import { TypedEventEmitter } from './TypedEventEmitter';
 import {
     getId,
@@ -123,6 +123,20 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
         return true;
     }
 
+    private syncPlayerSessionApi(currentApi: PlayerAPI): PlayerAPI {
+        const activeSession = this.player.node?.ws?.session;
+        if (
+            activeSession &&
+            currentApi.session?.id &&
+            currentApi.session.id !== activeSession.id
+        ) {
+            const refreshed = activeSession.player(this.player.id);
+            this.player.api = refreshed;
+            return refreshed;
+        }
+        return currentApi;
+    }
+
     private enqueueVoiceSubmission(
         api: PlayerAPI,
         seq: number,
@@ -133,16 +147,30 @@ export class PlayerVoice extends TypedEventEmitter<PlayerVoiceEvents> {
             if (this.submissionSeq !== seq || this.player.api !== api) {
                 return true;
             }
+            let activeApi = this.syncPlayerSessionApi(api);
             this.player.node.emit('debug', {
                 system: 'player',
                 subsystem: 'voice',
                 message: 'submitting voice update to node.',
                 player: this.player,
             });
-            const data = await api.update({ voice: voicePayload });
-            if (this.submissionSeq === seq && this.player.api === api) {
+            let data;
+            try {
+                data = await activeApi.update({ voice: voicePayload });
+            } catch (error) {
+                if (!isSessionNotFoundError(error)) {
+                    throw error;
+                }
+                const nextApi = this.syncPlayerSessionApi(activeApi);
+                if (nextApi === activeApi) {
+                    throw error;
+                }
+                activeApi = nextApi;
+                data = await activeApi.update({ voice: voicePayload });
+            }
+            if (this.submissionSeq === seq && this.player.api === activeApi) {
                 this.submittedVoiceKey = voiceKey;
-                this.submittedApi = api;
+                this.submittedApi = activeApi;
                 this.player.patch(data);
             }
             return true;

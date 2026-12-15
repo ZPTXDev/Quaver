@@ -16,6 +16,7 @@ import { isRecord, isValidNativeWSMessage } from './validators';
 
 const DEFAULT_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_RESUME_TIMEOUT_SECONDS = 60;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> {
     static readonly NATIVE_OPS: readonly LavalinkWSMessage['op'][] = [
@@ -35,6 +36,8 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
     private reconnectionResolve?: (value: boolean) => void;
     private reconnectAbort?: AbortController;
     private cancellingSocket: WebSocket | null = null;
+    private heartbeatTimer?: ReturnType<typeof setInterval>;
+    private awaitingPong = false;
     private connectedAt?: number;
     private readyAt?: number;
     private reconnectTry = 0;
@@ -140,6 +143,12 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
             );
         };
 
+        socket.on('pong', (): void => {
+            if (this.socket === socket) {
+                this.awaitingPong = false;
+            }
+        });
+
         this.socket = socket;
         this.connectedAt = performance.now();
     }
@@ -161,9 +170,32 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         });
     }
 
+    invalidateSession(sessionId?: string): boolean {
+        if (sessionId && this.session?.id !== sessionId) {
+            return false;
+        }
+        this.session = null;
+        this.stopHeartbeat();
+        const socket = this.socket;
+        if (
+            socket &&
+            this.state !== LavalinkWSClientState.Disconnecting &&
+            (socket.readyState === WebSocket.OPEN ||
+                socket.readyState === WebSocket.CONNECTING)
+        ) {
+            this.emit(
+                'debug',
+                `invalidating stale session${sessionId ? ` '${sessionId}'` : ''} and terminating WebSocket`,
+            );
+            socket.terminate();
+        }
+        return true;
+    }
+
     disconnect(code = 1000, reason = 'closing'): boolean {
         this.abortReconnect();
         this.resolveReconnection(false);
+        this.stopHeartbeat();
 
         const socket = this.socket;
         if (
@@ -184,6 +216,50 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         return true;
     }
 
+    private startHeartbeat(socket: WebSocket): void {
+        this.stopHeartbeat();
+        const intervalMs =
+            this.options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+        if (intervalMs <= 0 || !Number.isFinite(intervalMs)) {
+            return;
+        }
+        this.awaitingPong = false;
+        this.heartbeatTimer = setInterval((): void => {
+            if (
+                this.socket !== socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+                this.stopHeartbeat();
+                return;
+            }
+            if (this.awaitingPong) {
+                this.emit(
+                    'debug',
+                    'WebSocket heartbeat timed out; terminating stale connection',
+                );
+                this.stopHeartbeat();
+                socket.terminate();
+                return;
+            }
+            this.awaitingPong = true;
+            try {
+                socket.ping();
+            } catch {
+                this.stopHeartbeat();
+                socket.terminate();
+            }
+        }, intervalMs);
+        this.heartbeatTimer.unref?.();
+    }
+
+    private stopHeartbeat(): void {
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = undefined;
+        }
+        this.awaitingPong = false;
+    }
+
     private abortReconnect(): void {
         if (this.reconnectAbort) {
             this.reconnectAbort.abort();
@@ -200,6 +276,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
     }
 
     private detachCurrentSocket(): void {
+        this.stopHeartbeat();
         const previous = this.socket;
         if (!previous) {
             return;
@@ -257,6 +334,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         if (this.socket !== socket) {
             return;
         }
+        this.startHeartbeat(socket);
         const reconnected = this.state === LavalinkWSClientState.Reconnecting;
         this.state = LavalinkWSClientState.Handshaking;
         this.resolveReconnection(true);
@@ -308,6 +386,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         if (this.socket !== socket) {
             return;
         }
+        this.stopHeartbeat();
 
         if (this.state === LavalinkWSClientState.Reconnecting) {
             this.resolveReconnection(false);
@@ -375,6 +454,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         closeInfo: { code: number; reason: string; wasClean: boolean },
         debugMessage: string,
     ): void {
+        this.session = null;
         this.state = LavalinkWSClientState.Idle;
         this.emit('debug', debugMessage);
         this.emit('disconnected', { ...closeInfo, reconnecting: false });
@@ -564,6 +644,7 @@ export class LavalinkWSClient extends TypedEventEmitter<LavalinkWSClientEvents> 
         if (this.socket !== socket) {
             return;
         }
+        this.awaitingPong = false;
 
         const text = this.decodeRawData(data);
         let payload: unknown;

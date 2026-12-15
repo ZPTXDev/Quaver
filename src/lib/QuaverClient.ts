@@ -197,11 +197,17 @@ export class QuaverClient extends Client {
             );
         }
         // inject interactionCreate event to interactionHandler
-        this.on('interactionCreate', (interaction): void =>
-            this.interactionHandler
-                .getEventHandler()
-                .execute.call(this.interactionHandler, interaction),
-        );
+        this.on('interactionCreate', (interaction): void => {
+            void Promise.resolve(
+                this.interactionHandler
+                    .getEventHandler()
+                    .execute.call(this.interactionHandler, interaction),
+            ).catch((error: unknown): void => {
+                if (error instanceof Error) {
+                    logger.error(`${error.message}\n${error.stack}`);
+                }
+            });
+        });
     }
 
     private setupHealthEventForwarding(): void {

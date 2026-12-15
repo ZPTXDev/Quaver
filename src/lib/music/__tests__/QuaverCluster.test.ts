@@ -576,4 +576,66 @@ describe('QuaverNode, QuaverPlayerManager, ClusterPlayerManager, and QuaverClust
         expect(pOrphan.node).toBe(c2);
         expect(p2Direct).toBeDefined();
     });
+
+    it('fails over player to a healthy node and retries transparently on 404 Session not found', async () => {
+        const { LavalinkAPIError } = await import('../lavalink');
+        const { client, guild } = makeMockClientAndGuild('g-404', 'singapore');
+        const cluster = new QuaverCluster(
+            {
+                nodes: [
+                    { info: { host: 'stale-1', port: 2333, auth: 'pw' }, region: 'singapore' },
+                    { info: { host: 'healthy-2', port: 2334, auth: 'pw' }, region: 'us-east' },
+                ],
+                discord: { userId: 'bot-1', sendGatewayCommand: vi.fn() },
+            },
+            client,
+        );
+        clusters.push(cluster);
+
+        const n1 = cluster.nodes.get('stale-1:2333')!;
+        const n2 = cluster.nodes.get('healthy-2:2334')!;
+        const staleSess = makeMockSession('stale-1', async () => {
+            throw new LavalinkAPIError(
+                {
+                    timestamp: Date.now(),
+                    status: 404,
+                    error: 'Not Found',
+                    message: 'Session not found',
+                    path: '/v4/sessions/sess-stale-1/players/g-404',
+                },
+                404,
+            );
+        });
+        const origPlayerFn = staleSess.player;
+        staleSess.player = vi.fn(() => ({
+            ...origPlayerFn(),
+            session: staleSess,
+        }));
+        const healthySess = makeMockSession('healthy-2');
+        const origHealthyPlayerFn = healthySess.player;
+        healthySess.player = vi.fn(() => ({
+            ...origHealthyPlayerFn(),
+            session: healthySess,
+        }));
+
+        setNodeReady(n1, staleSess, { players: 0, lavalinkLoad: 0.05 });
+        setNodeReady(n2, healthySess, { players: 1, lavalinkLoad: 0.2 });
+
+        const player = cluster.players.create(guild, 'vc-1');
+        player.voice.voiceUpdate = {
+            sessionId: 'vs-1',
+            event: {
+                guild_id: 'g-404',
+                token: 'vtok',
+                endpoint: 'c-sin14.discord.media:2083',
+            },
+        };
+        expect(player.node).toBe(n1);
+
+        await player.play('encoded-live-stream');
+
+        expect(n1.ws.session).toBeNull();
+        expect(player.node).toBe(n2);
+        expect(cluster.players.getNodeIdForGuild('g-404')).toBe('healthy-2:2334');
+    });
 });

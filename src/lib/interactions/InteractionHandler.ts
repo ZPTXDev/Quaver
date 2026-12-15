@@ -20,7 +20,6 @@ import { settings } from '#src/lib/util';
 import { getAbsoluteFileURL } from '@zptxdev/zptx-lib';
 import { Collection } from 'discord.js';
 import { readdirSync } from 'node:fs';
-import { isAsyncFunction } from 'node:util/types';
 import type { AllInteractions, InteractionHandlerMapsFlat } from '.';
 
 enum InteractionType {
@@ -221,11 +220,7 @@ export class InteractionHandler {
         }
         try {
             this.log(interaction, 'Executing handler');
-            if (isAsyncFunction(handler.execute)) {
-                await handler.execute.call(handler, interaction);
-                return;
-            }
-            handler.execute.call(handler, interaction);
+            await handler.execute.call(handler, interaction);
         } catch (error) {
             if (!(error instanceof Error)) {
                 return;
@@ -240,17 +235,25 @@ export class InteractionHandler {
             if (interaction.isAutocomplete()) {
                 return;
             }
-            await interaction.replyHandler.reply(
-                guild
-                    ? guild.locale('DISCORD.GENERIC_ERROR')
-                    : getLocaleString(
-                          settings.defaultLocaleCode,
-                          'DISCORD.GENERIC_ERROR',
-                      ),
-                {
-                    type: MessageOptionsBuilderType.Error,
-                },
-            );
+            try {
+                await interaction.replyHandler.reply(
+                    guild
+                        ? guild.locale('DISCORD.GENERIC_ERROR')
+                        : getLocaleString(
+                              settings.defaultLocaleCode,
+                              'DISCORD.GENERIC_ERROR',
+                          ),
+                    {
+                        type: MessageOptionsBuilderType.Error,
+                    },
+                );
+            } catch (replyError) {
+                if (replyError instanceof Error) {
+                    logger.error(
+                        `Failed to send error reply: ${replyError.message}\n${replyError.stack}`,
+                    );
+                }
+            }
         }
     }
 
