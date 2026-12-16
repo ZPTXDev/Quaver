@@ -142,6 +142,7 @@ export interface InstanceGuildUpdate {
 export interface PermissionCheckRequest {
     guildId: Snowflake;
     channelId: Snowflake;
+    requireSendMessages?: boolean;
 }
 
 export interface PermissionCheckResponse {
@@ -206,6 +207,7 @@ export interface WebGuildInstanceSummary extends WebGuildSummaryEntry {
     botUserId: Snowflake | null;
     botTag: string;
     role: MultiInstanceRole;
+    unavailable?: boolean;
 }
 
 export interface WebInstancesResponse {

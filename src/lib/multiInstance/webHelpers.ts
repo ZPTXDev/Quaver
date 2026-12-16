@@ -14,7 +14,10 @@ const GUILD_WIDE_WEB_EVENTS = new Set([
     'instancesUpdate',
 ]);
 
-const SECONDARY_FORWARDABLE_GUILD_EVENTS = new Set(['stayFeatureUpdate']);
+const SECONDARY_FORWARDABLE_GUILD_EVENTS = new Set([
+    'stayFeatureUpdate',
+    'smartQueueFeatureUpdate',
+]);
 
 const SUMMARY_CHANGING_WEB_EVENTS = new Set([
     'channelUpdate',

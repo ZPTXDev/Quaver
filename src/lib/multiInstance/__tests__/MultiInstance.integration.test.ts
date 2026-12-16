@@ -862,15 +862,31 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
             PermissionsBitField.Flags.ViewChannel,
             PermissionsBitField.Flags.Connect,
             PermissionsBitField.Flags.Speak,
+            PermissionsBitField.Flags.SendMessages,
+        ];
+        const noSendPerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
         ];
         const vcFree = makeVoiceChannel('vc-free', {
             'bot-main': [],
             'bot-2': fullVoicePerms,
             'bot-3': fullVoicePerms,
         });
+        const vcNoSend = makeVoiceChannel('vc-nosend', {
+            'bot-main': [],
+            'bot-2': noSendPerms,
+            'bot-3': noSendPerms,
+        });
         const mainGuild: any = {
             id: 'g-race',
-            channels: { cache: new Map([['vc-free', vcFree]]) },
+            channels: {
+                cache: new Map([
+                    ['vc-free', vcFree],
+                    ['vc-nosend', vcNoSend],
+                ]),
+            },
             members: {
                 cache: new Map<string, any>([
                     ['bot-main', { id: 'bot-main', voice: { channelId: 'vc-busy' } }],
@@ -894,7 +910,12 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         const makeSec = (id: string, botId: string): MultiInstanceWorker => {
             const g: any = {
                 id: 'g-race',
-                channels: { cache: new Map([['vc-free', vcFree]]) },
+                channels: {
+                    cache: new Map([
+                        ['vc-free', vcFree],
+                        ['vc-nosend', vcNoSend],
+                    ]),
+                },
                 members: { cache: new Map(), me: { id: botId, voice: { channelId: null } } },
             };
             const c = createMockClient({
@@ -924,6 +945,15 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         worker3.connect();
         await waitFor(() => worker2.isReady && worker3.isReady);
         expect(readyCallbackFired).toBe(true);
+        expect(service.hasSecondaryInstanceInGuild('instance-2', 'g-race')).toBe(
+            true,
+        );
+        expect(
+            service.hasSecondaryInstanceInGuild('instance-2', 'g-other'),
+        ).toBe(false);
+        expect(
+            await service.resolveWebAddInstance(mainGuild, 'vc-nosend'),
+        ).toBeNull();
 
         const [first, second] = await Promise.all([
             service.resolveWebAddInstance(mainGuild, 'vc-free'),

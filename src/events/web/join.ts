@@ -28,7 +28,10 @@ export default {
         const targetInstanceId =
             instanceId &&
             (instanceId === mainId ||
-                client.multiInstanceService?.hasSecondaryInstance(instanceId))
+                client.multiInstanceService?.hasSecondaryInstanceInGuild(
+                    instanceId,
+                    guildId,
+                ))
                 ? instanceId
                 : mainId;
         if (socket.focused) {

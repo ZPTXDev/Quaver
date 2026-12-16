@@ -12,6 +12,7 @@ import {
 export function canBotConnectToChannel(
     channel: GuildBasedChannel | null | undefined,
     botUserId: Snowflake,
+    requireSendMessages = false,
 ): boolean {
     if (!channel || !channel.isVoiceBased()) return false;
     const perms = channel.permissionsFor(botUserId);
@@ -19,6 +20,7 @@ export function canBotConnectToChannel(
 
     const hasBasicPerms = perms.has([
         PermissionsBitField.Flags.ViewChannel,
+        ...(requireSendMessages ? [PermissionsBitField.Flags.SendMessages] : []),
         PermissionsBitField.Flags.Connect,
         PermissionsBitField.Flags.Speak,
     ]);

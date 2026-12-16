@@ -1,14 +1,22 @@
 import { settings } from '#src/lib/util/settings';
+import { createHash } from 'node:crypto';
+
+const MAX_ENCODED_ID_LENGTH = 64;
 
 /**
- * Injective, filename-safe encoding for instance IDs so distinct IDs
- * (for example `a.b` and `a_b`) never collapse to the same filename.
+ * Injective, bounded, filename-safe encoding for instance IDs so distinct IDs
+ * never collapse to the same filename or exceed filesystem filename limits.
  */
 export function encodeInstanceId(id: string): string {
-    return id.replace(
+    const encoded = id.replace(
         /[^a-zA-Z0-9-]/g,
         (ch): string => `_${ch.codePointAt(0)!.toString(16)}_`,
     );
+    if (encoded.length <= MAX_ENCODED_ID_LENGTH) {
+        return encoded;
+    }
+    const digest = createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 16);
+    return `${encoded.slice(0, MAX_ENCODED_ID_LENGTH - digest.length - 1)}-${digest}`;
 }
 
 export function getSecondaryInstanceFileSuffix(): string | null {

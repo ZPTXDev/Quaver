@@ -234,6 +234,7 @@ async function restoreSecondarySessions(
     states.attempts = (states.attempts ?? 0) + 1;
     await stateManager.save(states);
 
+    let restoredCount = 0;
     for (const [guildId, snapshot] of entries) {
         const discordGuild = client.guilds.cache.get(guildId);
         if (!discordGuild || client.music?.players.cache.has(guildId)) {
@@ -244,6 +245,7 @@ async function restoreSecondarySessions(
             const guild = await QuaverGuild.wrap(discordGuild);
             const restored = await restorePlayer(guild, snapshot, resumed);
             if (restored) {
+                restoredCount++;
                 delete states[guildId];
             }
         } catch (error) {
@@ -252,6 +254,10 @@ async function restoreSecondarySessions(
                 error,
             );
         }
+    }
+
+    if (restoredCount > 0) {
+        await client.multiInstanceWorker?.reconcileActivePlayerSettings();
     }
 
     const remaining = getSnapshotEntries(states);

@@ -66,26 +66,35 @@ type WebActorUser = { id: Snowflake; username: string };
 type WrappedGuild = QuaverGuild<Initialized> & Guild;
 type WebActor = { id: Snowflake; tag: string };
 
-const GUILD_FEATURE_MAP: Record<
+const GUILD_FEATURE_MAP = new Map<
     string,
     {
         key: 'autolyrics' | 'autoplay' | 'smartqueue';
         event: string;
     }
-> = {
-    [UpdateItemType.AutoLyricsFeature]: {
-        key: 'autolyrics',
-        event: 'autoLyricsFeatureUpdate',
-    },
-    [UpdateItemType.AutoPlayFeature]: {
-        key: 'autoplay',
-        event: 'autoPlayFeatureUpdate',
-    },
-    [UpdateItemType.SmartQueueFeature]: {
-        key: 'smartqueue',
-        event: 'smartQueueFeatureUpdate',
-    },
-};
+>([
+    [
+        UpdateItemType.AutoLyricsFeature,
+        {
+            key: 'autolyrics',
+            event: 'autoLyricsFeatureUpdate',
+        },
+    ],
+    [
+        UpdateItemType.AutoPlayFeature,
+        {
+            key: 'autoplay',
+            event: 'autoPlayFeatureUpdate',
+        },
+    ],
+    [
+        UpdateItemType.SmartQueueFeature,
+        {
+            key: 'smartqueue',
+            event: 'smartQueueFeatureUpdate',
+        },
+    ],
+]);
 
 const CHANNEL_CHECK_EXEMPT = new Set<string>([
     UpdateItemType.StayFeature,
@@ -231,12 +240,15 @@ async function handleAddUpdate(
     if (!player) return Response.GenericError;
 
     const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
-    await player.addTracksToQueue(
+    const addResult = await player.addTracksToQueue(
         resolvedTracks.tracks,
         user.id,
         false,
         showArtist,
     );
+    if (addResult === PlayerResponse.RestartInProgress) {
+        return Response.GenericError;
+    }
     guild.sendWebUpdate('queueUpdate', player.decorateQueue());
     return Response.Success;
 }
@@ -393,7 +405,7 @@ async function handleGuildFeatureUpdate(
     featureType: string,
     enabled: boolean,
 ): Promise<Response> {
-    const config = GUILD_FEATURE_MAP[featureType];
+    const config = GUILD_FEATURE_MAP.get(featureType);
     if (!config) return Response.GenericError;
     const member = await guild.members.fetch(user.id);
     if (!member?.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
@@ -416,7 +428,10 @@ async function handleGuildFeatureUpdate(
             await guild.settings.set(config.key, enabled);
             const player = await client.music?.players.fetch(guild.id);
             if (player) {
-                await player.setAlternate(enabled);
+                const altRes = await player.setAlternate(enabled);
+                if (altRes !== PlayerResponse.Success) {
+                    guild.sendWebUpdate(config.event, { enabled });
+                }
             } else {
                 guild.sendWebUpdate(config.event, { enabled });
             }
@@ -524,7 +539,7 @@ export async function executeWebUpdateForClient(
             ),
         };
     }
-    if (GUILD_FEATURE_MAP[item.type]) {
+    if (GUILD_FEATURE_MAP.has(item.type)) {
         return {
             status: await handleGuildFeatureUpdate(
                 client,
@@ -615,7 +630,7 @@ export default {
             id: socket.user.id,
             username: socket.user.username,
         };
-        if (GUILD_FEATURE_MAP[item.type]) {
+        if (GUILD_FEATURE_MAP.has(item.type)) {
             const res = await executeWebUpdateForClient(
                 client,
                 guildId,

@@ -45,9 +45,23 @@ async function populateGuildStates(
         for (const guild of guilds) {
             if (!guild.botInGuild) continue;
             const instances = summaries.get(guild.id) ?? [];
-            const active = instances.find((inst): boolean => !inst.idle);
-            guild.idle = !active;
-            guild.track = active ? active.track : '';
+            const active = instances.find(
+                (inst): boolean => !inst.idle && !inst.unavailable,
+            );
+            const hasUnavailable = instances.some((inst): boolean =>
+                Boolean(inst.unavailable),
+            );
+            if (active) {
+                guild.idle = false;
+                guild.track = active.track;
+            } else if (hasUnavailable) {
+                guild.idle =
+                    guild.idle ??
+                    !instances.some((inst): boolean => inst.channelId !== null);
+            } else {
+                guild.idle = true;
+                guild.track = '';
+            }
             guild.instances = instances;
         }
         return guilds;
@@ -101,9 +115,15 @@ export default {
         if (settings.premiumEnabled) {
             for (const webGuild of webGuilds) {
                 if (!webGuild.botInGuild) continue;
-                const guild = await QuaverGuild.wrap(
-                    client.guilds.cache.get(webGuild.id),
-                );
+                const cachedGuild = client.guilds.cache.get(webGuild.id);
+                if (!cachedGuild) {
+                    webGuild.botInGuild = false;
+                    webGuild.idle = true;
+                    webGuild.track = '';
+                    webGuild.instances = undefined;
+                    continue;
+                }
+                const guild = await QuaverGuild.wrap(cachedGuild);
                 for (const feature of [
                     'autolyrics',
                     'autoplay',

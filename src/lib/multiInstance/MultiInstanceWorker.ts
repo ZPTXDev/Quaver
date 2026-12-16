@@ -53,6 +53,7 @@ export class MultiInstanceWorker {
     private registered = false;
     private readyWaiters: Array<(ready: boolean) => void> = [];
     private onReadyCallbacks: Array<() => void> = [];
+    private readonly syncingSmartQueueGuilds = new Set<Snowflake>();
 
     constructor(
         client: QuaverClient,
@@ -195,12 +196,17 @@ export class MultiInstanceWorker {
 
         socket.on(
             'settings:smartQueue',
-            (payload: SmartQueueSyncPayload): void => {
+            async (payload: SmartQueueSyncPayload): Promise<void> => {
                 const player = this.client.music?.players.cache.get(
                     payload.guildId,
                 );
                 if (player) {
-                    player.setAlternate(payload.enabled);
+                    this.syncingSmartQueueGuilds.add(payload.guildId);
+                    try {
+                        await player.setAlternate(payload.enabled);
+                    } finally {
+                        this.syncingSmartQueueGuilds.delete(payload.guildId);
+                    }
                 }
             },
         );
@@ -275,7 +281,7 @@ export class MultiInstanceWorker {
         );
     }
 
-    private async reconcileActivePlayerSettings(): Promise<void> {
+    public async reconcileActivePlayerSettings(): Promise<void> {
         const players = this.client.music?.players.cache;
         if (!players || players.size === 0) return;
 
@@ -315,6 +321,12 @@ export class MultiInstanceWorker {
     ): void {
         if (!this.socket || !this.connected || !this.registered) return;
         if (!shouldSecondaryForwardWebEvent(event)) return;
+        if (
+            event === 'smartQueueFeatureUpdate' &&
+            this.syncingSmartQueueGuilds.has(guildId)
+        ) {
+            return;
+        }
         const payload: WebPlaybackEventPayload = { guildId, event, args };
         this.socket.emit('web:playbackEvent', payload);
     }
@@ -465,7 +477,11 @@ export class MultiInstanceWorker {
         if (!botUserId) return false;
         const guild = this.client.guilds.cache.get(req.guildId);
         const channel = guild?.channels.cache.get(req.channelId);
-        return canBotConnectToChannel(channel, botUserId);
+        return canBotConnectToChannel(
+            channel,
+            botUserId,
+            Boolean(req.requireSendMessages),
+        );
     }
 
     private async runDispatchedInteraction(

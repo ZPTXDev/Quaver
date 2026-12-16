@@ -73,7 +73,10 @@ export default {
                             instanceId,
                             guildId,
                         );
-                    response = remote.ok ? remote.player : null;
+                    if (!remote.ok) {
+                        return callback({ status: 'error-generic' });
+                    }
+                    response = remote.player;
                 } else {
                     const player = await client.music.players.fetch(guildId);
                     response = serializeWebPlayerState(

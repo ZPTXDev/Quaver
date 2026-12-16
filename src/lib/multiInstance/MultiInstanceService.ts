@@ -1,6 +1,12 @@
 import type { QuaverClient } from '#src/lib/QuaverClient';
+import {
+    MessageOptionsBuilderType,
+    ReplyHandler,
+} from '#src/lib/ReplyHandler';
 import { data } from '#src/lib/data';
+import { QuaverGuild } from '#src/lib/guild';
 import type { AllInteractions, QuaverInteraction } from '#src/lib/interactions';
+import { getLocaleString } from '#src/lib/locales';
 import { logger } from '#src/lib/logger';
 import { confirmationTimeout, searchState } from '#src/lib/state';
 import { settings } from '#src/lib/util/settings';
@@ -140,6 +146,7 @@ export class MultiInstanceService {
         Snowflake,
         NodeJS.Timeout
     >();
+    private readonly instancesBroadcastGen = new Map<Snowflake, number>();
     private readonly cleanupTimer: NodeJS.Timeout;
 
     constructor(
@@ -369,6 +376,41 @@ export class MultiInstanceService {
                 message: `Secondary '${instanceId}' failed while executing interaction ${payload.interactionId}: ${payload.error ?? 'Unknown error'}`,
                 label: 'MultiInstance',
             });
+            void this.sendFailedInteractionFallback(payload.interactionId);
+        }
+    }
+
+    private async sendFailedInteractionFallback(
+        interactionId: Snowflake,
+    ): Promise<void> {
+        const entry = this.activeInteractions.get(interactionId);
+        if (!entry) return;
+        const interaction = entry.interaction;
+        if (interaction.isAutocomplete()) return;
+        const status = interaction as unknown as {
+            replied?: boolean;
+        };
+        if (status.replied) return;
+        try {
+            const guild = interaction.guild
+                ? await QuaverGuild.wrap(interaction.guild)
+                : null;
+            const message = guild
+                ? guild.locale('DISCORD.GENERIC_ERROR')
+                : getLocaleString(
+                      settings.defaultLocaleCode,
+                      'DISCORD.GENERIC_ERROR',
+                  );
+            const replyHandler =
+                interaction.replyHandler ?? new ReplyHandler(interaction);
+            await replyHandler.reply(message, {
+                type: MessageOptionsBuilderType.Error,
+            });
+        } catch (error) {
+            logger.warn({
+                message: `Failed sending fallback error reply for interaction ${interactionId}: ${error instanceof Error ? error.message : String(error)}`,
+                label: 'MultiInstance',
+            });
         }
     }
 
@@ -574,14 +616,20 @@ export class MultiInstanceService {
         entry: RegisteredInstance,
         guild: Guild,
         voiceChannelId: Snowflake,
+        requireSendMessages = false,
     ): Promise<boolean> {
         const channel = guild.channels.cache.get(voiceChannelId);
         if (channel && guild.members.cache.has(entry.botUserId)) {
-            return canBotConnectToChannel(channel, entry.botUserId);
+            return canBotConnectToChannel(
+                channel,
+                entry.botUserId,
+                requireSendMessages,
+            );
         }
         return this.requestPermissionCheck(entry.socket, {
             guildId: guild.id,
             channelId: voiceChannelId,
+            requireSendMessages,
         });
     }
 
@@ -606,13 +654,14 @@ export class MultiInstanceService {
         guild: Guild,
         voiceChannelId: Snowflake,
         ownerInteractionId: Snowflake,
+        requireSendMessages = false,
     ): Promise<string | null> {
         const channel = guild.channels.cache.get(voiceChannelId);
         const mainUserId = this.client.user?.id;
         if (
             mainUserId &&
             !this.isMainOccupiedInGuild(guild.id) &&
-            canBotConnectToChannel(channel, mainUserId)
+            canBotConnectToChannel(channel, mainUserId, requireSendMessages)
         ) {
             return this.config.id;
         }
@@ -633,6 +682,7 @@ export class MultiInstanceService {
                 candidate,
                 guild,
                 voiceChannelId,
+                requireSendMessages,
             );
             if (!canConnect) continue;
             const existingOwner = this.findInstanceInVoiceChannel(
@@ -866,6 +916,13 @@ export class MultiInstanceService {
         return this.instances.has(instanceId);
     }
 
+    public hasSecondaryInstanceInGuild(
+        instanceId: string,
+        guildId: Snowflake,
+    ): boolean {
+        return Boolean(this.instances.get(instanceId)?.guildIds.has(guildId));
+    }
+
     private hasWebListeners(guildId: Snowflake): boolean {
         if (!settings.features.web.enabled) return false;
         const room = this.io.sockets?.adapter?.rooms?.get(
@@ -876,12 +933,20 @@ export class MultiInstanceService {
 
     public scheduleInstancesBroadcast(guildId: Snowflake): void {
         if (!this.hasWebListeners(guildId)) return;
+        const gen = (this.instancesBroadcastGen.get(guildId) ?? 0) + 1;
+        this.instancesBroadcastGen.set(guildId, gen);
         if (this.instancesBroadcastTimers.has(guildId)) return;
         const timer = setTimeout((): void => {
             this.instancesBroadcastTimers.delete(guildId);
             if (!this.hasWebListeners(guildId)) return;
+            const dispatchGen = this.instancesBroadcastGen.get(guildId);
             void this.getGuildInstances(guildId)
                 .then((info): void => {
+                    if (
+                        this.instancesBroadcastGen.get(guildId) !== dispatchGen
+                    ) {
+                        return;
+                    }
                     this.io
                         .to(getGuildWebRoom(guildId))
                         .emit('instancesUpdate', info.instances);
@@ -963,10 +1028,11 @@ export class MultiInstanceService {
             botUserId: entry.botUserId,
             botTag: entry.botTag,
             role: 'secondary',
-            idle: remote ? remote.idle : true,
+            idle: remote ? remote.idle : channelId === null,
             track: remote ? remote.track : '',
             channelId,
             channelName,
+            ...(remote ? {} : { unavailable: true }),
         };
     }
 
@@ -1006,12 +1072,15 @@ export class MultiInstanceService {
         );
 
         for (const { entry, matched, summaries } of resolved) {
+            const current = this.instances.get(entry.instanceId);
+            if (!current || current !== entry) continue;
             for (const guildId of matched) {
+                if (!current.guildIds.has(guildId)) continue;
                 result
                     .get(guildId)
                     ?.push(
                         this.buildSecondaryGuildSummary(
-                            entry,
+                            current,
                             guildId,
                             summaries[guildId],
                         ),
@@ -1151,7 +1220,7 @@ export class MultiInstanceService {
             if (
                 mainUserId &&
                 !this.isMainOccupiedInGuild(guild.id) &&
-                canBotConnectToChannel(channel, mainUserId)
+                canBotConnectToChannel(channel, mainUserId, true)
             ) {
                 return this.config.id;
             }
@@ -1165,6 +1234,7 @@ export class MultiInstanceService {
             entry,
             guild,
             voiceChannelId,
+            true,
         );
         if (!canConnect) {
             return null;
@@ -1225,6 +1295,7 @@ export class MultiInstanceService {
             guild,
             userVoiceChannelId,
             allocationId,
+            true,
         );
         if (!free) return null;
         return {
@@ -1299,6 +1370,7 @@ export class MultiInstanceService {
             clearTimeout(timer);
         }
         this.instancesBroadcastTimers.clear();
+        this.instancesBroadcastGen.clear();
         for (const entry of this.instances.values()) {
             entry.socket.disconnect(true);
         }
