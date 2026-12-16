@@ -312,4 +312,56 @@ describe('LavalinkWSClient', () => {
         expect(handshakeCancelClient.state).toBe(LavalinkWSClientState.Idle);
         expect(hcErrors).toEqual([]);
     });
+
+    it('invalidates stale sessions without sending dead Session-Id header and terminates unresponsive sockets on heartbeat timeout', async () => {
+        const srv = await startWsServer();
+        const { wsClient } = makeWsClient(srv.port, {
+            userId: 'bot-stale',
+            reconnecting: { delay: () => 25, tries: 3 },
+            resuming: { timeout: 60 },
+        });
+        wsClient.connect();
+        await vi.waitFor((): void => {
+            expect(srv.connections).toHaveLength(1);
+        });
+        srv.connections[0].send(
+            JSON.stringify({
+                op: 'ready',
+                resumed: false,
+                sessionId: 'dead-sess',
+            }),
+        );
+        await vi.waitFor((): void => {
+            expect(wsClient.session?.id).toBe('dead-sess');
+        });
+
+        expect(wsClient.invalidateSession('wrong-sess')).toBe(false);
+        expect(wsClient.session?.id).toBe('dead-sess');
+
+        expect(wsClient.invalidateSession('dead-sess')).toBe(true);
+        expect(wsClient.session).toBeNull();
+        await vi.waitFor((): void => {
+            expect(srv.connections).toHaveLength(2);
+        });
+        expect(srv.headers[1]['session-id']).toBeUndefined();
+
+        const { wsClient: hbClient } = makeWsClient(srv.port, {
+            userId: 'bot-hb',
+            reconnecting: false,
+            heartbeatIntervalMs: 30,
+        });
+        const hbDisconnected = new Promise<boolean>((resolve): void => {
+            hbClient.once('disconnected', (ev): void =>
+                resolve(ev.reconnecting),
+            );
+        });
+        hbClient.connect();
+        await vi.waitFor((): void => {
+            expect(hbClient.active).toBe(true);
+        });
+        const sock = hbClient.socket!;
+        vi.spyOn(sock, 'ping').mockImplementation((): void => undefined);
+        expect(await hbDisconnected).toBe(false);
+        expect(hbClient.state).toBe(LavalinkWSClientState.Idle);
+    });
 });

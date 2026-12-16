@@ -310,4 +310,31 @@ describe('InteractionHandler', () => {
         await eventHandler.execute(fakeInteraction);
         expect(handleSpy).toHaveBeenCalledWith(fakeInteraction);
     });
+
+    it('awaits and catches rejections from bound async handlers created via setExecute', async () => {
+        const { ChatInputCommandHandler } = await import('#src/lib/builders');
+        const ih = new InteractionHandler({} as any);
+        const cmdHandler = new ChatInputCommandHandler().setExecute(
+            async (): Promise<void> => {
+                await Promise.resolve();
+                throw new Error('bound async failure');
+            },
+        );
+        (ih as any).handlers.chatInputCommands.set('play', cmdHandler);
+
+        const cmd = createBaseInteraction({
+            isCommand: () => true,
+            isChatInputCommand: () => true,
+            inGuild: () => false,
+            guild: null,
+            commandName: 'play',
+            options: { data: [] },
+            channel: { isThread: () => false },
+        });
+        await ih.handle(cmd);
+        expect(loggerMock.error).toHaveBeenCalledWith(
+            expect.stringContaining('bound async failure'),
+        );
+        expect(cmd.reply).toHaveBeenCalledTimes(1);
+    });
 });

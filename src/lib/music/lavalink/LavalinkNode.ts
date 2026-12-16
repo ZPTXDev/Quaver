@@ -22,6 +22,10 @@ export class LavalinkNode<
     readonly ws: LavalinkWSClient;
     readonly api: LavalinkAPI;
     userId: string | undefined;
+    onSessionNotFound?: (
+        player: LavalinkPlayer<this>,
+        deadSessionId: string,
+    ) => Promise<boolean>;
 
     constructor(options: NodeOptions) {
         super();
@@ -39,9 +43,22 @@ export class LavalinkNode<
         this.players = this.createPlayerManager();
 
         this.rest.on('request', (event): void => {
+            if (
+                event.type === 'fail' &&
+                event.response.status === 404 &&
+                event.error.message.toLowerCase().includes('session not found')
+            ) {
+                const deadSessionId = this.extractSessionIdFromPath(
+                    event.error.path,
+                );
+                if (deadSessionId) {
+                    this.ws.invalidateSession(deadSessionId);
+                }
+            }
             this.emitNodeEvent('request', event);
         });
         this.ws.on('ready', (event): void => {
+            this.syncPlayersToCurrentSession();
             this.emitNodeEvent('ready', event);
         });
         this.ws.on('debug', (message): void => {
@@ -110,6 +127,27 @@ export class LavalinkNode<
         return (
             this.emit as (...emitArgs: unknown[]) => boolean
         )(event, ...args);
+    }
+
+    private extractSessionIdFromPath(path?: string): string | null {
+        if (!path) return null;
+        const match = /^\/v4\/sessions\/([^/?#]+)/.exec(path);
+        if (!match) return null;
+        try {
+            return decodeURIComponent(match[1]);
+        } catch {
+            return match[1];
+        }
+    }
+
+    private syncPlayersToCurrentSession(): void {
+        const session = this.ws.session;
+        if (!session) return;
+        for (const player of this.players.cache.values()) {
+            if (player.api.session?.id !== session.id) {
+                player.api = session.player(player.id);
+            }
+        }
     }
 
     protected handlePlayerMessage(
