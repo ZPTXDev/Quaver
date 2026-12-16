@@ -12,6 +12,7 @@ import type { QuaverNode, QuaverPlayer } from '#src/lib/music';
 import { LavalinkWSClientState } from '#src/lib/music/lavalink';
 import type { QuaverChannels } from '#src/lib/util';
 import { Check, getFailedChecks, settings } from '#src/lib/util';
+import { waitForGuildRestoreCleanup } from '#src/events/music/ready';
 import type { Guild, GuildTextBasedChannel, Snowflake } from 'discord.js';
 import { ChannelType, GuildMember, PermissionsBitField } from 'discord.js';
 import { GuildBuilders } from './GuildBuilders';
@@ -170,6 +171,7 @@ export class QuaverGuild<S extends Uninitialized | Initialized> {
     async getPlayer(
         options?: PlayerCreationData,
     ): Promise<QuaverPlayer<QuaverNode> | undefined> {
+        await waitForGuildRestoreCleanup(this.guild.id);
         let player = await this.client.music.players.fetch(this.guild.id);
         if (
             options?.voiceChannelId &&

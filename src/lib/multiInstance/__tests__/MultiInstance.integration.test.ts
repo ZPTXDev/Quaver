@@ -1102,10 +1102,13 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         }
 
         // Register legitimate worker2 in g-sec
+        let rejectFirstSmartQueue: ((err: Error) => void) | null = null;
         const appliedOrders: boolean[] = [];
         const setAlternate = vi.fn(async (enabled: boolean) => {
             if (enabled === true && appliedOrders.length === 0) {
-                throw new Error('Transient proxy disconnect');
+                await new Promise<void>((_, reject) => {
+                    rejectFirstSmartQueue = reject;
+                });
             }
             appliedOrders.push(enabled);
         });
@@ -1192,9 +1195,356 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         service.releaseWebAllocation('instance-2', 'g-sec', addVc2!.allocationId);
 
         // SmartQueue sync catches rejections safely without unhandledRejection and processes subsequent updates in order
+        let smartQueueDelivered = 0;
+        (worker2 as any).socket.on('settings:smartQueue', () => {
+            smartQueueDelivered += 1;
+        });
         service.broadcastSmartQueueUpdate('g-sec', true);
+        await waitFor(() => rejectFirstSmartQueue !== null);
         service.broadcastSmartQueueUpdate('g-sec', false);
+        await waitFor(() => smartQueueDelivered === 2);
+        expect(setAlternate.mock.calls.length).toBe(1);
+        rejectFirstSmartQueue!(new Error('Transient proxy disconnect'));
         await waitFor(() => setAlternate.mock.calls.length === 2);
         expect(appliedOrders).toEqual([false]);
+    });
+
+    it('enforces coordinator-verified membership, malformed payload guards, same-channel Web Add co-ownership, local commit confirmation, generation resets, and Stay reconciliation', async () => {
+        const prevWebEnabled = testSettings.features.web.enabled;
+        const prevStayEnabled = testSettings.features.stay.enabled;
+        testSettings.features.web.enabled = true;
+        testSettings.features.stay.enabled = true;
+        try {
+            const fullPerms = [
+                PermissionsBitField.Flags.ViewChannel,
+                PermissionsBitField.Flags.Connect,
+                PermissionsBitField.Flags.Speak,
+                PermissionsBitField.Flags.SendMessages,
+            ];
+            const vc1 = makeVoiceChannel('vc-1', {
+                'bot-main': fullPerms,
+                'bot-2': fullPerms,
+            });
+            const vc2 = makeVoiceChannel('vc-2', {
+                'bot-main': fullPerms,
+                'bot-2': fullPerms,
+            });
+            const mainGuild: any = {
+                id: 'g-ver',
+                name: 'Verified Guild',
+                channels: {
+                    cache: new Map([
+                        ['vc-1', vc1],
+                        ['vc-2', vc2],
+                    ]),
+                },
+                members: {
+                    cache: new Map<string, any>([
+                        [
+                            'bot-main',
+                            { id: 'bot-main', voice: { channelId: null } },
+                        ],
+                        ['bot-2', { id: 'bot-2', voice: { channelId: null } }],
+                    ]),
+                    me: { id: 'bot-main', voice: { channelId: null } },
+                },
+            };
+            const unverifiedGuild: any = {
+                id: 'g-unverified',
+                name: 'Unverified Guild',
+                channels: {
+                    cache: new Map([['vc-1', vc1]]),
+                },
+                members: {
+                    cache: new Map<string, any>([
+                        [
+                            'bot-main',
+                            { id: 'bot-main', voice: { channelId: null } },
+                        ],
+                    ]),
+                    fetch: vi.fn(async () => null),
+                    me: { id: 'bot-main', voice: { channelId: null } },
+                },
+            };
+            const mainClient = createMockClient({
+                botId: 'bot-main',
+                botTag: 'QuaverMain#0001',
+                guilds: new Map([
+                    ['g-ver', mainGuild],
+                    ['g-unverified', unverifiedGuild],
+                ]),
+            });
+            mainGuild.client = mainClient;
+            unverifiedGuild.client = mainClient;
+            const service = new MultiInstanceService(ioServer, mainClient, {
+                id: 'main',
+                secret: SECRET,
+                namespace: '/multi-instance',
+            });
+            services.push(service);
+
+            const secPlayer: any = {
+                voice: { channelId: null },
+                memory: { alternate: false },
+                setAlternate: vi.fn(async (enabled: boolean) => {
+                    secPlayer.memory.alternate = enabled;
+                }),
+                reconcileStayTimeout: vi.fn(),
+            };
+            const secGuild: any = {
+                id: 'g-ver',
+                name: 'Verified Guild',
+                channels: { cache: mainGuild.channels.cache },
+                members: {
+                    cache: new Map(),
+                    me: { id: 'bot-2', voice: { channelId: null } },
+                },
+            };
+            const secClient = createMockClient({
+                botId: 'bot-2',
+                botTag: 'Quaver2#0002',
+                guilds: new Map([['g-ver', secGuild]]),
+                players: new Map([['g-ver', secPlayer]]),
+            });
+            secGuild.client = secClient;
+            const worker = new MultiInstanceWorker(secClient, {
+                id: 'instance-2',
+                secret: SECRET,
+                mainUrl: baseUrl,
+                namespace: '/multi-instance',
+            });
+            workers.push(worker);
+            worker.connect();
+            await waitFor(() => worker.isReady);
+
+            const workerSocket = (worker as any).socket;
+
+            // 1. Coordinator-verified guild membership (data:request and web:playbackEvent)
+            workerSocket.emit('instance:guildUpdate', {
+                guildId: 'g-unverified',
+                joined: true,
+            });
+            await waitFor(
+                () =>
+                    (service as any).instances
+                        .get('instance-2')
+                        ?.guildIds.has('g-unverified') === true,
+            );
+            const spoofedData = await worker.sendDataProxyRequest({
+                op: 'get',
+                key: 'g-unverified',
+                item: 'settings.locale',
+            });
+            expect(spoofedData.ok).toBe(false);
+            expect(spoofedData.error).toMatch(/verified access/i);
+
+            const emitted: Array<{ room: string; event: string }> = [];
+            const origTo = ioServer.to.bind(ioServer);
+            const toSpy = vi.spyOn(ioServer, 'to').mockImplementation(((
+                room: any,
+            ) => {
+                const op = origTo(room);
+                const origEmit = op.emit.bind(op);
+                op.emit = ((event: string, ...args: any[]) => {
+                    emitted.push({ room: String(room), event });
+                    return origEmit(event, ...args);
+                }) as any;
+                return op;
+            }) as any);
+            try {
+                workerSocket.emit('web:playbackEvent', {
+                    guildId: 'g-unverified',
+                    event: 'queueUpdate',
+                    args: [[]],
+                });
+                workerSocket.emit('web:playbackEvent', {
+                    guildId: 'g-ver',
+                    event: 'arbitraryEvent',
+                    args: [],
+                });
+                workerSocket.emit('web:playbackEvent', {
+                    guildId: 'g-ver',
+                    event: 'queueUpdate',
+                    args: [[]],
+                });
+                await waitFor(() =>
+                    emitted.some(
+                        (e) =>
+                            e.event === 'queueUpdate' &&
+                            e.room === 'guild:g-ver:instance-2',
+                    ),
+                );
+                expect(
+                    emitted.some((e) => e.room.includes('g-unverified')),
+                ).toBe(false);
+                expect(
+                    emitted.some((e) => e.event === 'arbitraryEvent'),
+                ).toBe(false);
+            } finally {
+                toSpy.mockRestore();
+            }
+
+            // 2. Malformed socket payloads return safe denials without throwing
+            const badAllocRes = await new Promise<any>((resolve) =>
+                workerSocket.emit(
+                    'interaction:checkAllocation',
+                    null,
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(badAllocRes).toEqual({ allowed: false });
+
+            const badWebAllocRes = await new Promise<any>((resolve) =>
+                workerSocket.emit(
+                    'web:checkAllocation',
+                    { guildId: 123 },
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(badWebAllocRes).toEqual({ held: false });
+
+            const badActionRes = await new Promise<any>((resolve) =>
+                workerSocket.emit(
+                    'interaction:action',
+                    { interactionId: null, action: 42 },
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(badActionRes.ok).toBe(false);
+
+            // 3. Same-channel reportVoiceState preserves co-owned Web Add holders; channel change releases them
+            const first = await service.resolveWebAddInstance(
+                mainGuild,
+                'vc-1',
+                'instance-2',
+            );
+            const second = await service.resolveWebAddInstance(
+                mainGuild,
+                'vc-1',
+                'instance-2',
+            );
+            expect(first?.instanceId).toBe('instance-2');
+            expect(first?.allocationId).not.toBe('');
+            expect(second?.instanceId).toBe('instance-2');
+            expect(second?.allocationId).not.toBe('');
+
+            worker.reportVoiceState('g-ver', 'vc-1');
+            await waitFor(
+                () =>
+                    (service as any).instances
+                        .get('instance-2')
+                        ?.voiceChannels.get('g-ver') === 'vc-1',
+            );
+            expect(
+                await worker.confirmWebAllocation(
+                    'g-ver',
+                    second!.allocationId,
+                    { commit: false },
+                ),
+            ).toBe(true);
+
+            worker.reportVoiceState('g-ver', 'vc-2');
+            await waitFor(
+                () =>
+                    (service as any).instances
+                        .get('instance-2')
+                        ?.voiceChannels.get('g-ver') === 'vc-2',
+            );
+            expect(
+                await worker.confirmWebAllocation(
+                    'g-ver',
+                    second!.allocationId,
+                    { commit: false },
+                ),
+            ).toBe(false);
+
+            worker.reportVoiceState('g-ver', null);
+            await waitFor(
+                () =>
+                    !(service as any).instances
+                        .get('instance-2')
+                        ?.voiceChannels.has('g-ver'),
+            );
+
+            // 4. confirmLocalWebAllocation confirms/commits active main allocations and rejects unknown/released ones
+            const mainAlloc = await service.resolveWebAddInstance(
+                mainGuild,
+                'vc-1',
+                'main',
+            );
+            expect(mainAlloc?.instanceId).toBe('main');
+            expect(mainAlloc?.allocationId).not.toBe('');
+            expect(
+                service.confirmLocalWebAllocation(
+                    'g-ver',
+                    mainAlloc!.allocationId,
+                    false,
+                ),
+            ).toBe(true);
+            expect(
+                service.confirmLocalWebAllocation(
+                    'g-ver',
+                    mainAlloc!.allocationId,
+                    true,
+                ),
+            ).toBe(true);
+            expect(
+                service.confirmLocalWebAllocation(
+                    'g-ver',
+                    'unknown-alloc',
+                    true,
+                ),
+            ).toBe(false);
+            service.releaseWebAllocation(
+                'main',
+                'g-ver',
+                mainAlloc!.allocationId,
+            );
+            expect(
+                service.confirmLocalWebAllocation(
+                    'g-ver',
+                    mainAlloc!.allocationId,
+                    true,
+                ),
+            ).toBe(false);
+
+            // 5. SmartQueue coordinator generation reset + Stay reconciliation on reconnect
+            service.broadcastSmartQueueUpdate('g-ver', true);
+            service.broadcastSmartQueueUpdate('g-ver', false);
+            await waitFor(() => secPlayer.setAlternate.mock.calls.length === 2);
+            expect(secPlayer.memory.alternate).toBe(false);
+
+            worker.disconnect();
+            service.destroy();
+            ioServer.of('/multi-instance').removeAllListeners('connection');
+            secPlayer.voice.channelId = 'vc-1';
+            secPlayer.reconcileStayTimeout.mockClear();
+            await data.guild.set('g-ver', 'settings.stay.enabled', false);
+
+            const service2 = new MultiInstanceService(ioServer, mainClient, {
+                id: 'main',
+                secret: SECRET,
+                namespace: '/multi-instance',
+            });
+            services.push(service2);
+            worker.connect();
+            await waitFor(
+                () =>
+                    worker.isReady &&
+                    secPlayer.reconcileStayTimeout.mock.calls.length >= 1,
+            );
+            expect(secPlayer.reconcileStayTimeout).toHaveBeenCalledWith(
+                expect.anything(),
+                false,
+                null,
+            );
+
+            service2.broadcastSmartQueueUpdate('g-ver', true);
+            await waitFor(() => secPlayer.setAlternate.mock.calls.length === 3);
+            expect(secPlayer.memory.alternate).toBe(true);
+        } finally {
+            testSettings.features.web.enabled = prevWebEnabled;
+            testSettings.features.stay.enabled = prevStayEnabled;
+        }
     });
 });

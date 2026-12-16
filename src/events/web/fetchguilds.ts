@@ -44,6 +44,13 @@ async function populateGuildStates(
             await client.multiInstanceService.getMultiGuildSummaries(inGuildIds);
         for (const guild of guilds) {
             if (!guild.botInGuild) continue;
+            if (!client.guilds.cache.has(guild.id)) {
+                guild.botInGuild = false;
+                guild.idle = true;
+                guild.track = '';
+                guild.instances = undefined;
+                continue;
+            }
             const instances = summaries.get(guild.id) ?? [];
             const active = instances.find(
                 (inst): boolean => !inst.idle && !inst.unavailable,
@@ -52,9 +59,7 @@ async function populateGuildStates(
                 guild.idle = false;
                 guild.track = active.track;
             } else {
-                guild.idle = !instances.some(
-                    (inst): boolean => inst.channelId !== null,
-                );
+                guild.idle = true;
                 guild.track = '';
             }
             guild.instances = instances;

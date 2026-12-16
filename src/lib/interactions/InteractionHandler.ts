@@ -307,6 +307,24 @@ export class InteractionHandler {
                 }
             }
         }
+        if (
+            (interaction as unknown as { __isRemote?: boolean }).__isRemote &&
+            this.client.multiInstanceWorker &&
+            !interaction.isAutocomplete()
+        ) {
+            const active =
+                await this.client.multiInstanceWorker.confirmInteractionActive(
+                    interaction.id,
+                );
+            if (!active) {
+                this.log(
+                    interaction,
+                    'Remote interaction canceled or expired before execution',
+                    'warn',
+                );
+                return;
+            }
+        }
         try {
             this.log(interaction, 'Executing handler');
             await handler.execute.call(handler, interaction);

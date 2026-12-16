@@ -61,6 +61,7 @@ export enum Response {
     AdPlayingError = 'error-ad-playing',
     NoPreviousTracksError = 'error-no-previous-tracks',
     NoFreeInstanceError = 'error-no-free-instance',
+    UnknownOutcomeError = 'error-unknown-outcome',
 }
 
 type WebActorUser = { id: Snowflake; username: string };
@@ -97,6 +98,7 @@ const GUILD_FEATURE_MAP = new Map<
     ],
 ]);
 
+// Guild-wide ManageGuild settings handled on main (mirrors /autoplay and /settings)
 const CHANNEL_CHECK_EXEMPT = new Set<string>([
     UpdateItemType.StayFeature,
     UpdateItemType.AutoLyricsFeature,
@@ -108,6 +110,7 @@ const CHANNEL_CHECK_EXEMPT = new Set<string>([
 export interface WebAddExecutionOptions {
     expectedVoiceChannelId?: Snowflake;
     allocationId?: Snowflake;
+    dispatchId?: Snowflake;
     deadlineAt?: number;
 }
 
@@ -156,11 +159,21 @@ async function verifyAddBeforeMutation(
     options?: WebAddExecutionOptions,
 ): Promise<Response> {
     if (isPastDeadline(options?.deadlineAt)) return Response.GenericError;
-    if (options?.allocationId && client.multiInstanceWorker) {
+    if (
+        client.multiInstanceWorker &&
+        (options?.allocationId || options?.dispatchId)
+    ) {
         const held = await client.multiInstanceWorker.confirmWebAllocation(
             guild.id,
+            options.allocationId ?? '',
+            { commit: true, dispatchId: options.dispatchId },
+        );
+        if (!held) return Response.GenericError;
+    } else if (options?.allocationId && client.multiInstanceService) {
+        const held = client.multiInstanceService.confirmLocalWebAllocation(
+            guild.id,
             options.allocationId,
-            { commit: true },
+            true,
         );
         if (!held) return Response.GenericError;
     }
@@ -200,6 +213,9 @@ async function handleAddUpdate(
     if (resolvedTracks.status !== Response.Success || !resolvedTracks.tracks) {
         return resolvedTracks.status;
     }
+    // Prepare async settings before requesting final lease commit so no stale
+    // async gap exists between commit confirmation and starting addTracksToQueue.
+    const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
     const precheck = await verifyAddBeforeMutation(
         client,
         guild,
@@ -210,15 +226,26 @@ async function handleAddUpdate(
 
     const targetVoiceChannelId =
         options?.expectedVoiceChannelId ?? member.voice.channelId;
-    const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
-        member.voice.channel) as QuaverChannels;
-    const player = await guild.getPlayer({
-        textChannel: targetChannel,
-        voiceChannelId: targetVoiceChannelId,
-    });
+    const existingPlayer = client.music.players.cache.get(guild.id);
+    let player: QuaverPlayer<QuaverNode> | undefined;
+    if (existingPlayer?.voice.connected) {
+        if (
+            existingPlayer.voice.channelId &&
+            existingPlayer.voice.channelId !== targetVoiceChannelId
+        ) {
+            return Response.ChannelMismatchError;
+        }
+        player = existingPlayer;
+    } else {
+        const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
+            member.voice.channel) as QuaverChannels;
+        player = await guild.getPlayer({
+            textChannel: targetChannel,
+            voiceChannelId: targetVoiceChannelId,
+        });
+    }
     if (!player) return Response.GenericError;
 
-    const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
     const addResult = await player.addTracksToQueue(
         resolvedTracks.tracks,
         user.id,
@@ -263,16 +290,19 @@ async function handleSkipUpdate(
     };
     if (isPastDeadline(deadlineAt)) return Response.GenericError;
     if (skip.users.includes(user.id)) return Response.GenericError;
-    skip.users.push(user.id);
-    if (skip.users.length >= skip.required) {
+    const wouldMeetQuorum = skip.users.length + 1 >= skip.required;
+    if (wouldMeetQuorum) {
         const showArtist =
             (await guild.settings.get<boolean>('showartist')) ?? true;
         if (isPastDeadline(deadlineAt)) return Response.GenericError;
+        skip.users.push(user.id);
+        player.memory.skip = skip;
         const response = await player.skipCurrentTrack(actor, showArtist);
         return response === PlayerResponse.Success
             ? Response.Success
             : Response.GenericError;
     }
+    skip.users.push(user.id);
     player.memory.skip = skip;
     return Response.Success;
 }

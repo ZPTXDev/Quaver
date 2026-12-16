@@ -20,6 +20,8 @@ import type {
     InteractionAllocationCheckResponse,
     InteractionCancelPayload,
     InteractionCompletePayload,
+    InteractionConfirmActiveRequest,
+    InteractionConfirmActiveResponse,
     PermissionCheckRequest,
     PermissionCheckResponse,
     SerializedInteraction,
@@ -35,7 +37,7 @@ import type {
     WebUpdateRequest,
     WebUpdateResponse,
 } from './types';
-import { assertValidMultiInstanceUrl } from './url';
+import { buildMultiInstanceSocketUrl } from './url';
 import {
     getLocalGuildPlaybackSummary,
     serializeWebPlayerState,
@@ -50,8 +52,17 @@ export interface MultiInstanceWorkerConfig {
     requestTimeoutMs: number;
 }
 
+export interface ReconcileSettingsOptions {
+    smartQueue?: Record<Snowflake, number>;
+    stay?: Record<Snowflake, number>;
+    generation?: string;
+}
+
 const WEB_DEADLINE_SAFETY_MARGIN_MS = 500;
 const CANCELED_INTERACTION_TTL_MS = 2 * 60 * 1000;
+const MAX_REGISTRATION_RETRIES = 5;
+const BASE_REGISTRATION_RETRY_MS = 1000;
+const MAX_REGISTRATION_RETRY_MS = 15000;
 
 export class MultiInstanceWorker {
     private readonly client: QuaverClient;
@@ -59,12 +70,18 @@ export class MultiInstanceWorker {
     private socket: Socket | null = null;
     private connected = false;
     private registered = false;
+    private coordinatorGeneration: string | null = null;
     private readyWaiters: Array<(ready: boolean) => void> = [];
     private onReadyCallbacks: Array<() => void> = [];
     private readonly smartQueueChains = new Map<Snowflake, Promise<void>>();
     private readonly smartQueueLatestVersion = new Map<Snowflake, number>();
     private readonly smartQueueAppliedVersion = new Map<Snowflake, number>();
+    private readonly stayChains = new Map<Snowflake, Promise<void>>();
+    private readonly stayLatestVersion = new Map<Snowflake, number>();
+    private readonly stayAppliedVersion = new Map<Snowflake, number>();
     private readonly canceledInteractions = new Map<Snowflake, number>();
+    private registrationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    private registrationRetryAttempt = 0;
 
     constructor(
         client: QuaverClient,
@@ -120,6 +137,13 @@ export class MultiInstanceWorker {
         });
     }
 
+    private clearRegistrationRetry(): void {
+        if (this.registrationRetryTimer) {
+            clearTimeout(this.registrationRetryTimer);
+            this.registrationRetryTimer = null;
+        }
+    }
+
     private notifyReadyWaiters(ready: boolean): void {
         const waiters = this.readyWaiters;
         this.readyWaiters = [];
@@ -166,6 +190,29 @@ export class MultiInstanceWorker {
         return tail;
     }
 
+    private enqueueStayTask(
+        guildId: Snowflake,
+        task: () => Promise<void>,
+    ): Promise<void> {
+        const previous = this.stayChains.get(guildId) ?? Promise.resolve();
+        const next = previous
+            .catch((): void => undefined)
+            .then(task)
+            .catch((error): void => {
+                logger.warn({
+                    message: `Stay sync task failed for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+                    label: 'MultiInstance',
+                });
+            });
+        const tail = next.finally((): void => {
+            if (this.stayChains.get(guildId) === tail) {
+                this.stayChains.delete(guildId);
+            }
+        });
+        this.stayChains.set(guildId, tail);
+        return tail;
+    }
+
     private pruneCanceledInteractions(): void {
         const now = Date.now();
         for (const [id, expiresAt] of this.canceledInteractions) {
@@ -185,9 +232,10 @@ export class MultiInstanceWorker {
 
     public connect(): void {
         if (this.socket) return;
-        assertValidMultiInstanceUrl(this.config.mainUrl);
-        const base = this.config.mainUrl.replace(/\/+$/, '');
-        const url = `${base}${this.config.namespace}`;
+        const url = buildMultiInstanceSocketUrl(
+            this.config.mainUrl,
+            this.config.namespace,
+        );
         const socket = createClientSocket(url, {
             auth: {
                 secret: this.config.secret,
@@ -200,6 +248,8 @@ export class MultiInstanceWorker {
         this.socket = socket;
 
         socket.on('connect', (): void => {
+            this.clearRegistrationRetry();
+            this.registrationRetryAttempt = 0;
             this.connected = true;
             this.registered = false;
             logger.info({
@@ -210,6 +260,8 @@ export class MultiInstanceWorker {
         });
 
         socket.on('disconnect', (reason): void => {
+            this.clearRegistrationRetry();
+            this.registrationRetryAttempt = 0;
             this.connected = false;
             this.registered = false;
             logger.warn({
@@ -267,6 +319,15 @@ export class MultiInstanceWorker {
             'settings:smartQueue',
             (payload: SmartQueueSyncPayload): void => {
                 if (!payload?.guildId) return;
+                if (
+                    payload.generation &&
+                    this.coordinatorGeneration &&
+                    payload.generation !== this.coordinatorGeneration
+                ) {
+                    return;
+                }
+                const expectedGen =
+                    payload.generation ?? this.coordinatorGeneration;
                 const version =
                     typeof payload.version === 'number'
                         ? payload.version
@@ -280,6 +341,7 @@ export class MultiInstanceWorker {
                 void this.enqueueSmartQueueTask(
                     payload.guildId,
                     async (): Promise<void> => {
+                        if (expectedGen !== this.coordinatorGeneration) return;
                         const applied =
                             this.smartQueueAppliedVersion.get(
                                 payload.guildId,
@@ -294,6 +356,7 @@ export class MultiInstanceWorker {
                             undefined,
                             true,
                         );
+                        if (expectedGen !== this.coordinatorGeneration) return;
                         this.smartQueueAppliedVersion.set(
                             payload.guildId,
                             version,
@@ -305,7 +368,33 @@ export class MultiInstanceWorker {
 
         socket.on('settings:stay', (payload: StaySyncPayload): void => {
             if (!payload?.guildId) return;
-            void this.handleStaySync(payload);
+            if (
+                payload.generation &&
+                this.coordinatorGeneration &&
+                payload.generation !== this.coordinatorGeneration
+            ) {
+                return;
+            }
+            const expectedGen =
+                payload.generation ?? this.coordinatorGeneration;
+            const version =
+                typeof payload.version === 'number'
+                    ? payload.version
+                    : (this.stayLatestVersion.get(payload.guildId) ?? 0) + 1;
+            const latest = this.stayLatestVersion.get(payload.guildId) ?? 0;
+            if (version < latest) return;
+            this.stayLatestVersion.set(payload.guildId, version);
+
+            void this.enqueueStayTask(
+                payload.guildId,
+                async (): Promise<void> => {
+                    if (expectedGen !== this.coordinatorGeneration) return;
+                    const applied =
+                        this.stayAppliedVersion.get(payload.guildId) ?? 0;
+                    if (version < applied) return;
+                    await this.handleStaySync(payload, version, expectedGen);
+                },
+            );
         });
 
         socket.on(
@@ -342,23 +431,20 @@ export class MultiInstanceWorker {
         );
     }
 
-    private async handleStaySync(payload: StaySyncPayload): Promise<void> {
-        try {
-            const player = this.client.music?.players.cache.get(payload.guildId);
-            const rawGuild = this.client.guilds.cache.get(payload.guildId);
-            if (!player || !rawGuild) return;
-            const guild = await QuaverGuild.wrap(rawGuild);
-            player.reconcileStayTimeout(
-                guild,
-                payload.enabled,
-                payload.channelId,
-            );
-        } catch (error) {
-            logger.warn({
-                message: `Failed reconciling Stay timer for guild ${payload.guildId}: ${error instanceof Error ? error.message : String(error)}`,
-                label: 'MultiInstance',
-            });
-        }
+    private async handleStaySync(
+        payload: StaySyncPayload,
+        version: number,
+        expectedGen: string | null,
+    ): Promise<void> {
+        const player = this.client.music?.players.cache.get(payload.guildId);
+        const rawGuild = this.client.guilds.cache.get(payload.guildId);
+        if (!player || !rawGuild) return;
+        const guild = await QuaverGuild.wrap(rawGuild);
+        if (expectedGen !== this.coordinatorGeneration) return;
+        const latest = this.stayLatestVersion.get(payload.guildId) ?? 0;
+        if (version < latest) return;
+        player.reconcileStayTimeout(guild, payload.enabled, payload.channelId);
+        this.stayAppliedVersion.set(payload.guildId, version);
     }
 
     public sendRegistration(): void {
@@ -386,40 +472,101 @@ export class MultiInstanceWorker {
                 'instance:register',
                 payload,
                 (err: Error | null, ack?: InstanceRegistrationAck): void => {
-                    if (socket !== this.socket) return;
-                    if (err || !ack?.ok) {
+                    if (socket !== this.socket || !this.connected) return;
+                    if (err) {
+                        this.registered = false;
+                        if (
+                            this.registrationRetryAttempt <
+                            MAX_REGISTRATION_RETRIES
+                        ) {
+                            this.registrationRetryAttempt++;
+                            const delayMs = Math.min(
+                                BASE_REGISTRATION_RETRY_MS *
+                                    2 ** (this.registrationRetryAttempt - 1),
+                                MAX_REGISTRATION_RETRY_MS,
+                            );
+                            logger.warn({
+                                message: `Registration timed out for secondary '${this.config.id}'; retrying attempt ${this.registrationRetryAttempt}/${MAX_REGISTRATION_RETRIES} in ${delayMs}ms.`,
+                                label: 'MultiInstance',
+                            });
+                            this.clearRegistrationRetry();
+                            this.registrationRetryTimer = setTimeout(
+                                (): void => {
+                                    this.registrationRetryTimer = null;
+                                    if (
+                                        this.socket === socket &&
+                                        this.connected &&
+                                        !this.registered
+                                    ) {
+                                        this.sendRegistration();
+                                    }
+                                },
+                                delayMs,
+                            );
+                            this.registrationRetryTimer.unref?.();
+                        } else {
+                            logger.error({
+                                message: `Failed to register secondary '${this.config.id}' after ${MAX_REGISTRATION_RETRIES} attempts: ${err.message}`,
+                                label: 'MultiInstance',
+                            });
+                        }
+                        return;
+                    }
+                    this.clearRegistrationRetry();
+                    this.registrationRetryAttempt = 0;
+                    if (!ack?.ok) {
                         this.registered = false;
                         logger.error({
-                            message: `Failed to register secondary '${this.config.id}': ${err?.message ?? ack?.error ?? 'Unknown error'}`,
+                            message: `Coordinator rejected registration for secondary '${this.config.id}': ${ack?.error ?? 'Unknown error'}`,
                             label: 'MultiInstance',
                         });
                         return;
                     }
+                    if (
+                        ack.coordinatorGeneration &&
+                        ack.coordinatorGeneration !== this.coordinatorGeneration
+                    ) {
+                        this.coordinatorGeneration = ack.coordinatorGeneration;
+                        this.smartQueueLatestVersion.clear();
+                        this.smartQueueAppliedVersion.clear();
+                        this.stayLatestVersion.clear();
+                        this.stayAppliedVersion.clear();
+                    }
                     this.registered = true;
                     this.notifyReadyWaiters(true);
-                    void this.reconcileActivePlayerSettings(
-                        ack.smartQueueVersions,
-                    );
+                    void this.reconcileActivePlayerSettings({
+                        smartQueue: ack.smartQueueVersions,
+                        stay: ack.stayVersions,
+                        generation: ack.coordinatorGeneration,
+                    });
                 },
             );
     }
 
     public async reconcileActivePlayerSettings(
-        coordinatorVersions?: Record<Snowflake, number>,
+        options?: ReconcileSettingsOptions,
     ): Promise<void> {
         const players = this.client.music?.players.cache;
         if (!players || players.size === 0) return;
 
+        const targetGen = options?.generation ?? this.coordinatorGeneration;
         const guildIds = [...players.keys()];
         await Promise.all(
             guildIds.map((guildId): Promise<void> => {
-                const startSeenVersion =
+                const startSqVersion =
                     this.smartQueueLatestVersion.get(guildId) ?? 0;
-                const snapshotVersion =
-                    coordinatorVersions?.[guildId] ?? startSeenVersion;
-                return this.enqueueSmartQueueTask(
+                const sqSnapshotVersion =
+                    options?.smartQueue?.[guildId] ?? startSqVersion;
+
+                const startStayVersion =
+                    this.stayLatestVersion.get(guildId) ?? 0;
+                const staySnapshotVersion =
+                    options?.stay?.[guildId] ?? startStayVersion;
+
+                const sqPromise = this.enqueueSmartQueueTask(
                     guildId,
                     async (): Promise<void> => {
+                        if (targetGen !== this.coordinatorGeneration) return;
                         const player =
                             this.client.music?.players.cache.get(guildId);
                         if (!player) return;
@@ -434,28 +581,77 @@ export class MultiInstanceWorker {
                             (await guild.features.isFeatureActive(
                                 'smartqueue',
                             ));
-                        // If a newer live broadcast arrived after this reconciliation snapshot,
-                        // let that newer broadcast win instead of applying a stale setting.
+                        if (targetGen !== this.coordinatorGeneration) return;
                         const currentLatest =
                             this.smartQueueLatestVersion.get(guildId) ?? 0;
-                        if (currentLatest > snapshotVersion) {
+                        if (currentLatest > sqSnapshotVersion) {
                             return;
                         }
                         if (player.memory && player.memory.alternate !== enabled) {
                             await player.setAlternate(enabled, undefined, true);
                         }
-                        if (snapshotVersion > 0) {
+                        if (targetGen !== this.coordinatorGeneration) return;
+                        if (sqSnapshotVersion > 0) {
                             this.smartQueueAppliedVersion.set(
                                 guildId,
                                 Math.max(
                                     this.smartQueueAppliedVersion.get(
                                         guildId,
                                     ) ?? 0,
-                                    snapshotVersion,
+                                    sqSnapshotVersion,
                                 ),
                             );
                         }
                     },
+                );
+
+                const stayPromise = this.enqueueStayTask(
+                    guildId,
+                    async (): Promise<void> => {
+                        if (targetGen !== this.coordinatorGeneration) return;
+                        const player =
+                            this.client.music?.players.cache.get(guildId);
+                        if (!player) return;
+                        const discordGuild =
+                            this.client.guilds.cache.get(guildId);
+                        if (!discordGuild) return;
+                        const guild = await QuaverGuild.wrap(discordGuild);
+                        const stayEnabled =
+                            Boolean(
+                                await guild.settings.get<boolean>(
+                                    'stay.enabled',
+                                ),
+                            ) && (await guild.features.isFeatureActive('stay'));
+                        const stayChannelId = stayEnabled
+                            ? ((await guild.settings.get<Snowflake>(
+                                  'stay.channel',
+                              )) ?? null)
+                            : null;
+                        if (targetGen !== this.coordinatorGeneration) return;
+                        const currentLatest =
+                            this.stayLatestVersion.get(guildId) ?? 0;
+                        if (currentLatest > staySnapshotVersion) {
+                            return;
+                        }
+                        player.reconcileStayTimeout(
+                            guild,
+                            stayEnabled,
+                            stayChannelId,
+                        );
+                        if (staySnapshotVersion > 0) {
+                            this.stayAppliedVersion.set(
+                                guildId,
+                                Math.max(
+                                    this.stayAppliedVersion.get(guildId) ?? 0,
+                                    staySnapshotVersion,
+                                ),
+                            );
+                        }
+                    },
+                );
+
+                return Promise.all([sqPromise, stayPromise]).then(
+                    (): void => undefined,
                 );
             }),
         );
@@ -521,7 +717,11 @@ export class MultiInstanceWorker {
     public confirmWebAllocation(
         guildId: Snowflake,
         allocationId: Snowflake,
-        options?: { timeoutMs?: number; commit?: boolean },
+        options?: {
+            timeoutMs?: number;
+            commit?: boolean;
+            dispatchId?: Snowflake;
+        },
     ): Promise<boolean> {
         const socket = this.socket;
         if (!socket || !this.connected || !this.registered) {
@@ -530,7 +730,8 @@ export class MultiInstanceWorker {
         const timeoutMs = options?.timeoutMs ?? 2000;
         const payload: WebAllocationCheckRequest = {
             guildId,
-            allocationId,
+            allocationId: allocationId || undefined,
+            dispatchId: options?.dispatchId,
             commit: options?.commit,
         };
         return this.emitWithTimeout<WebAllocationCheckResponse>(
@@ -567,6 +768,26 @@ export class MultiInstanceWorker {
         ).then((res): boolean => Boolean(res?.allowed));
     }
 
+    public confirmInteractionActive(
+        interactionId: Snowflake,
+        timeoutMs = 2000,
+    ): Promise<boolean> {
+        const socket = this.socket;
+        if (!socket || !this.connected || !this.registered) {
+            return Promise.resolve(false);
+        }
+        if (this.isInteractionCanceled(interactionId)) {
+            return Promise.resolve(false);
+        }
+        const payload: InteractionConfirmActiveRequest = { interactionId };
+        return this.emitWithTimeout<InteractionConfirmActiveResponse>(
+            'interaction:confirmActive',
+            payload,
+            { active: false },
+            timeoutMs,
+        ).then((res): boolean => Boolean(res?.active));
+    }
+
     private async handleWebUpdate(
         req: WebUpdateRequest,
         receivedAt: number,
@@ -593,6 +814,7 @@ export class MultiInstanceWorker {
                 {
                     expectedVoiceChannelId: req.expectedVoiceChannelId,
                     allocationId: req.allocationId,
+                    dispatchId: req.dispatchId,
                     deadlineAt,
                 },
             );
@@ -741,15 +963,21 @@ export class MultiInstanceWorker {
     }
 
     public disconnect(): void {
+        this.clearRegistrationRetry();
+        this.registrationRetryAttempt = 0;
         if (!this.socket) return;
         this.socket.disconnect();
         this.socket = null;
         this.connected = false;
         this.registered = false;
+        this.coordinatorGeneration = null;
         this.onReadyCallbacks = [];
         this.smartQueueChains.clear();
         this.smartQueueLatestVersion.clear();
         this.smartQueueAppliedVersion.clear();
+        this.stayChains.clear();
+        this.stayLatestVersion.clear();
+        this.stayAppliedVersion.clear();
         this.canceledInteractions.clear();
         this.notifyReadyWaiters(false);
     }

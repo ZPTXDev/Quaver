@@ -535,4 +535,23 @@ describe('QuaverPlayer', () => {
         expect(await player.skipCurrentTrack()).toBe(PlayerResponse.PlayerIdle);
         expect(destroyPlayerMock).not.toHaveBeenCalled();
     });
+
+    it('scopes stay disconnect guard to the configured stay channel', async () => {
+        const { player, destroyPlayerMock } = createGuildAndPlayer();
+        player.voice.channelId = 'vc-1';
+        expect(await player.setStay(true, 'user-1')).toBe(
+            PlayerResponse.Success,
+        );
+
+        expect(await player.disconnect('vc-1', 'user-1')).toBe(
+            PlayerResponse.FeatureConflict,
+        );
+        expect(destroyPlayerMock).not.toHaveBeenCalled();
+
+        player.voice.channelId = 'vc-2';
+        expect(await player.disconnect('vc-2', 'user-1')).toBe(
+            PlayerResponse.Success,
+        );
+        expect(destroyPlayerMock).toHaveBeenCalledWith('g-1');
+    });
 });

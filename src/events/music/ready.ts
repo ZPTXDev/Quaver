@@ -15,6 +15,76 @@ interface RestoreOutcome {
     error?: unknown;
 }
 
+const guildRestoreCleanups = new Map<string, Promise<void>>();
+
+export async function waitForGuildRestoreCleanup(
+    guildId: string,
+): Promise<void> {
+    const pending = guildRestoreCleanups.get(guildId);
+    if (pending) {
+        await pending;
+    }
+}
+
+async function rollbackPartialRestorePlayer(
+    client: QuaverClient,
+    guildId: string,
+    partial: Awaited<ReturnType<QuaverClient['music']['players']['createFromJSON']>>,
+): Promise<void> {
+    const previous = guildRestoreCleanups.get(guildId);
+    let release!: () => void;
+    const cleanupPromise = new Promise<void>((resolve): void => {
+        release = resolve;
+    });
+    guildRestoreCleanups.set(guildId, cleanupPromise);
+
+    try {
+        if (previous) {
+            await previous.catch((): void => undefined);
+        }
+        const player = partial as unknown as {
+            timeout?: {
+                standard?: ReturnType<typeof setTimeout>;
+                pause?: ReturnType<typeof setTimeout>;
+            };
+            voice?: { disconnect?: () => void };
+            api?: { remove?: () => Promise<unknown> };
+        };
+        if (player.timeout?.standard) {
+            clearTimeout(player.timeout.standard);
+        }
+        if (player.timeout?.pause) {
+            clearTimeout(player.timeout.pause);
+        }
+
+        const players = client.music?.players as
+            | {
+                  cache?: Map<string, unknown>;
+                  detachPlayerIfSame?: (gid: string, target: unknown) => void;
+              }
+            | undefined;
+        if (players?.cache?.get(guildId) === partial) {
+            try {
+                player.voice?.disconnect?.();
+            } catch {
+                // ignore partial voice cleanup error
+            }
+            if (typeof player.api?.remove === 'function') {
+                await player.api.remove().catch((): void => undefined);
+            }
+            if (players.cache?.get(guildId) === partial) {
+                players.cache.delete(guildId);
+            }
+            players.detachPlayerIfSame?.(guildId, partial);
+        }
+    } finally {
+        release();
+        if (guildRestoreCleanups.get(guildId) === cleanupPromise) {
+            guildRestoreCleanups.delete(guildId);
+        }
+    }
+}
+
 async function restorePlayerWithOutcome(
     guild: QuaverGuild<Initialized> & Guild,
     snapshot: QuaverPlayerJSON,
@@ -35,6 +105,15 @@ async function restorePlayerWithOutcome(
         if (!hadExistingPlayer) {
             createdPlayer = player;
         }
+        const sessionMatches =
+            !player.node?.ws?.session?.id ||
+            !player.api?.session?.id ||
+            player.node.ws.session.id === player.api.session.id;
+        const actuallyResumed =
+            resumed &&
+            player.restoredFromResumedSession !== false &&
+            sessionMatches;
+
         await player.sendMessage(guild.locale('MUSIC.PLAYER.RESTORING'), {
             type: MessageOptionsBuilderType.Success,
         });
@@ -97,12 +176,12 @@ async function restorePlayerWithOutcome(
             }
 
             // If resumed, stop the current track (Lavalink already started it)
-            if (resumed && player.playing) {
+            if (actuallyResumed && player.playing) {
                 await player.stop();
             }
             // Advance to the next track
             await player.queue.start();
-        } else if (!resumed) {
+        } else if (!actuallyResumed) {
             // Normal restoration for non-ad tracks (not resumed)
             if (snapshot.queue.current && (snapshot.paused || snapshot.playing)) {
                 await player.play(snapshot.queue.current);
@@ -190,19 +269,18 @@ async function restorePlayerWithOutcome(
         }
 
         logger.info(
-            `[G ${guild.id}] Player restored from saved state (resumed = ${resumed})`,
+            `[G ${guild.id}] Player restored from saved state (resumed = ${actuallyResumed})`,
         );
         return { restored: true };
     } catch (error) {
         if (!hadExistingPlayer && playersCache) {
             const partial = createdPlayer ?? playersCache.get(guild.id) ?? null;
             if (partial && playersCache.get(guild.id) === partial) {
-                playersCache.delete(guild.id);
-                if (typeof partial.disconnect === 'function') {
-                    await Promise.resolve(partial.disconnect()).catch(
-                        (): void => undefined,
-                    );
-                }
+                await rollbackPartialRestorePlayer(
+                    guild.client,
+                    guild.id,
+                    partial,
+                );
             }
         }
         logger.error(`[G ${guild.id}] Failed to restore player`, error);
@@ -224,10 +302,23 @@ interface SecondaryRecoveryRequest {
     resumed: boolean;
 }
 
+const MAX_CONNECTED_RECOVERY_RETRIES = 5;
+const BASE_RECOVERY_BACKOFF_MS = 2000;
+const MAX_RECOVERY_BACKOFF_MS = 30000;
+
 let secondaryRecoveryActive = false;
 let pendingSecondaryRecovery: SecondaryRecoveryRequest | null = null;
 let secondaryRecoveryRetryRegistered = false;
 let pendingRetryRequest: SecondaryRecoveryRequest | null = null;
+let secondaryRecoveryBackoffTimer: ReturnType<typeof setTimeout> | null = null;
+let secondaryRecoveryBackoffAttempt = 0;
+
+function clearSecondaryRecoveryBackoff(): void {
+    if (secondaryRecoveryBackoffTimer) {
+        clearTimeout(secondaryRecoveryBackoffTimer);
+        secondaryRecoveryBackoffTimer = null;
+    }
+}
 
 function getSnapshotEntries(
     states: PlayerStatesRecord,
@@ -259,6 +350,8 @@ function scheduleSecondaryRecoveryOnReady(
     resumed: boolean,
 ): void {
     if (!client.multiInstanceWorker) return;
+    clearSecondaryRecoveryBackoff();
+    secondaryRecoveryBackoffAttempt = 0;
     pendingRetryRequest = { client, resumed };
     if (secondaryRecoveryRetryRegistered) return;
     secondaryRecoveryRetryRegistered = true;
@@ -271,10 +364,28 @@ function scheduleSecondaryRecoveryOnReady(
     });
 }
 
+function scheduleSecondaryRecoveryBackoff(
+    client: QuaverClient,
+    resumed: boolean,
+    delayMs: number,
+): void {
+    clearSecondaryRecoveryBackoff();
+    pendingRetryRequest = { client, resumed };
+    secondaryRecoveryBackoffTimer = setTimeout((): void => {
+        secondaryRecoveryBackoffTimer = null;
+        const req = pendingRetryRequest;
+        pendingRetryRequest = null;
+        if (!req) return;
+        void runSecondaryRecovery(req.client, req.resumed);
+    }, delayMs);
+    secondaryRecoveryBackoffTimer.unref?.();
+}
+
 async function runSecondaryRecovery(
     client: QuaverClient,
     resumed: boolean,
 ): Promise<void> {
+    clearSecondaryRecoveryBackoff();
     if (secondaryRecoveryRetryRegistered) {
         pendingRetryRequest = { client, resumed };
         if (client.multiInstanceWorker && !client.multiInstanceWorker.isReady) {
@@ -312,10 +423,12 @@ async function executeSecondaryRecoveryPass(
 
     const entries = getSnapshotEntries(states);
     if (entries.length === 0) {
+        secondaryRecoveryBackoffAttempt = 0;
         await stateManager.delete();
         return;
     }
 
+    const sessionIdBeforeWait = client.music?.ws?.session?.id ?? null;
     const ready = await client.multiInstanceWorker?.waitUntilReady(
         settings.multiInstance?.requestTimeoutMs ?? 15000,
     );
@@ -323,6 +436,13 @@ async function executeSecondaryRecoveryPass(
     if (pendingSecondaryRecovery) {
         effectiveResumed = pendingSecondaryRecovery.resumed;
         pendingSecondaryRecovery = null;
+    }
+    if (
+        effectiveResumed &&
+        sessionIdBeforeWait &&
+        client.music?.ws?.session?.id !== sessionIdBeforeWait
+    ) {
+        effectiveResumed = false;
     }
     if (!ready) {
         logger.warn(
@@ -376,11 +496,13 @@ async function executeSecondaryRecoveryPass(
     }
 
     if (restoredCount > 0) {
+        secondaryRecoveryBackoffAttempt = 0;
         await client.multiInstanceWorker?.reconcileActivePlayerSettings();
     }
 
     const remaining = getSnapshotEntries(states);
     if (remaining.length === 0) {
+        secondaryRecoveryBackoffAttempt = 0;
         await stateManager.delete();
         return;
     }
@@ -389,22 +511,51 @@ async function executeSecondaryRecoveryPass(
         states.attempts = (states.attempts ?? 0) + 1;
     }
 
+    let saveFailed = false;
     try {
         await stateManager.save(states);
     } catch (error) {
+        saveFailed = true;
         logger.error(
             'Failed saving remaining secondary recovery snapshot; preserving last valid snapshot on disk.',
             error,
         );
+    }
+
+    const shouldRetryOnDisconnect =
+        !client.multiInstanceWorker?.isReady &&
+        (interruptedByCoordinator ||
+            saveFailed ||
+            stateManager.shouldRestore(states));
+    if (shouldRetryOnDisconnect) {
+        scheduleSecondaryRecoveryOnReady(client, effectiveResumed);
         return;
     }
 
-    if (
-        interruptedByCoordinator ||
-        (!client.multiInstanceWorker?.isReady &&
-            stateManager.shouldRestore(states))
-    ) {
-        scheduleSecondaryRecoveryOnReady(client, effectiveResumed);
+    if (interruptedByCoordinator && client.multiInstanceWorker?.isReady) {
+        secondaryRecoveryBackoffAttempt++;
+        if (secondaryRecoveryBackoffAttempt <= MAX_CONNECTED_RECOVERY_RETRIES) {
+            const delayMs = Math.min(
+                BASE_RECOVERY_BACKOFF_MS *
+                    2 ** (secondaryRecoveryBackoffAttempt - 1),
+                MAX_RECOVERY_BACKOFF_MS,
+            );
+            logger.warn(
+                `Secondary recovery interrupted while coordinator is registered; scheduling retry #${secondaryRecoveryBackoffAttempt} in ${delayMs}ms.`,
+            );
+            scheduleSecondaryRecoveryBackoff(
+                client,
+                effectiveResumed,
+                delayMs,
+            );
+        } else {
+            secondaryRecoveryBackoffAttempt = 0;
+            states.attempts = (states.attempts ?? 0) + 1;
+            await stateManager.save(states).catch((): void => undefined);
+            logger.error(
+                'Exhausted connected secondary recovery retries due to repeated coordinator data timeouts.',
+            );
+        }
     }
 }
 

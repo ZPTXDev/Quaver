@@ -388,5 +388,25 @@ describe('SettingsSchema', () => {
             mainUrl: 'http://127.0.0.1:3000',
         };
         expect(SettingsSchema.safeParse(loopbackIpv4).success).toBe(true);
+
+        const trailingSlashHttps = createValidSettingsInput();
+        trailingSlashHttps.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com:3000/',
+        };
+        expect(SettingsSchema.safeParse(trailingSlashHttps).success).toBe(true);
+
+        const pathPrefixedHttps = createValidSettingsInput();
+        pathPrefixedHttps.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com/prefix',
+        };
+        expect(SettingsSchema.safeParse(pathPrefixedHttps).success).toBe(false);
     });
 });

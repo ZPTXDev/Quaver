@@ -18,13 +18,14 @@ import {
     Message,
     type Snowflake,
 } from 'discord.js';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Namespace, Server, Socket } from 'socket.io';
 import { canBotConnectToChannel } from './permissions';
 import {
     deserializeMessagePayload,
     serializeInteraction,
 } from './serialization';
+import { withGuildStayLock } from './smartQueueLock';
 import type {
     DataProxyRequest,
     DataProxyResponse,
@@ -40,6 +41,8 @@ import type {
     InteractionAllocationCheckResponse,
     InteractionCancelPayload,
     InteractionCompletePayload,
+    InteractionConfirmActiveRequest,
+    InteractionConfirmActiveResponse,
     PermissionCheckRequest,
     PermissionCheckResponse,
     RoutingDecision,
@@ -100,12 +103,14 @@ interface ActiveWebDispatch {
 interface ActiveInteractionEntry {
     interaction: QuaverInteraction<AllInteractions>;
     instanceId: string;
+    socketId: string;
     messages: Map<Snowflake, Message>;
     expiresAt: number;
 }
 
 interface MessageOwnerEntry {
     instanceId: string;
+    socketId?: string;
     expiresAt: number;
 }
 
@@ -152,6 +157,10 @@ function isAllowedDataItem(
     );
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
 function extractMessageFromResult(result: unknown): Message | null {
     if (result instanceof InteractionCallbackResponse) {
         return result.resource?.message ?? null;
@@ -170,6 +179,7 @@ export class MultiInstanceService {
     private readonly client: QuaverClient;
     private readonly config: MultiInstanceServiceConfig;
     private readonly namespace: Namespace;
+    private readonly coordinatorGeneration = randomUUID();
     private readonly instances = new Map<string, RegisteredInstance>();
     private readonly instanceBotBindings = new Map<string, Snowflake>();
     private readonly pendingAllocations = new Map<string, PendingAllocation>();
@@ -184,6 +194,7 @@ export class MultiInstanceService {
     >();
     private readonly messageOwners = new Map<Snowflake, MessageOwnerEntry>();
     private readonly smartQueueVersions = new Map<Snowflake, number>();
+    private readonly stayVersions = new Map<Snowflake, number>();
     private readonly instancesBroadcastTimers = new Map<
         Snowflake,
         NodeJS.Timeout
@@ -245,6 +256,42 @@ export class MultiInstanceService {
         return Boolean(current && current.socket.id === socket.id);
     }
 
+    /**
+     * Verifies guild membership using the coordinator's own Discord cache/fetch
+     * rather than trusting worker-supplied registration or guildUpdate payloads alone.
+     */
+    private async isBotVerifiedInGuild(
+        entry: RegisteredInstance,
+        guildId: Snowflake,
+    ): Promise<boolean> {
+        if (!entry.guildIds.has(guildId)) return false;
+        const guild = this.client.guilds.cache.get(guildId);
+        if (!guild) return false;
+        const members = guild.members as
+            | {
+                  cache?: Map<Snowflake, { user?: { bot?: boolean } }>;
+                  fetch?: (
+                      id: Snowflake,
+                  ) => Promise<{ user?: { bot?: boolean } } | null>;
+              }
+            | undefined;
+        let member = members?.cache?.get(entry.botUserId) ?? null;
+        if (!member && typeof members?.fetch === 'function') {
+            member = await members
+                .fetch(entry.botUserId)
+                .catch((): null => null);
+        }
+        if (!member) return false;
+        if (
+            member.user &&
+            typeof member.user.bot === 'boolean' &&
+            !member.user.bot
+        ) {
+            return false;
+        }
+        return true;
+    }
+
     private setupNamespace(): void {
         this.namespace.use((socket, next): void => {
             const auth = socket.handshake.auth as { secret?: unknown } | undefined;
@@ -273,7 +320,11 @@ export class MultiInstanceService {
                 payload: InstanceRegistration,
                 ack?: (res: InstanceRegistrationAck) => void,
             ): void => {
-                if (registeredId && registeredId !== payload?.instanceId) {
+                if (!isRecord(payload)) {
+                    ack?.({ ok: false, error: 'Invalid registration payload' });
+                    return;
+                }
+                if (registeredId && registeredId !== payload.instanceId) {
                     ack?.({
                         ok: false,
                         error: `Socket is already registered as '${registeredId}'`,
@@ -288,11 +339,26 @@ export class MultiInstanceService {
 
         socket.on('instance:voiceUpdate', (payload: InstanceVoiceUpdate): void => {
             if (!this.isActiveSocketForInstance(registeredId, socket)) return;
+            if (
+                !isRecord(payload) ||
+                typeof payload.guildId !== 'string' ||
+                (payload.channelId !== null &&
+                    typeof payload.channelId !== 'string')
+            ) {
+                return;
+            }
             this.handleVoiceUpdate(registeredId, payload);
         });
 
         socket.on('instance:guildUpdate', (payload: InstanceGuildUpdate): void => {
             if (!this.isActiveSocketForInstance(registeredId, socket)) return;
+            if (
+                !isRecord(payload) ||
+                typeof payload.guildId !== 'string' ||
+                typeof payload.joined !== 'boolean'
+            ) {
+                return;
+            }
             this.handleGuildUpdate(registeredId, payload);
         });
 
@@ -315,7 +381,14 @@ export class MultiInstanceService {
             'interaction:complete',
             (payload: InteractionCompletePayload): void => {
                 if (!this.isActiveSocketForInstance(registeredId, socket)) return;
-                this.handleInteractionComplete(registeredId, payload);
+                if (
+                    !isRecord(payload) ||
+                    typeof payload.interactionId !== 'string' ||
+                    typeof payload.ok !== 'boolean'
+                ) {
+                    return;
+                }
+                this.handleInteractionComplete(registeredId, socket, payload);
             },
         );
 
@@ -325,7 +398,13 @@ export class MultiInstanceService {
                 req: InteractionAllocationCheckRequest,
                 ack?: (res: InteractionAllocationCheckResponse) => void,
             ): void => {
-                if (!this.isActiveSocketForInstance(registeredId, socket)) {
+                if (
+                    !this.isActiveSocketForInstance(registeredId, socket) ||
+                    !isRecord(req) ||
+                    typeof req.guildId !== 'string' ||
+                    typeof req.interactionId !== 'string' ||
+                    typeof req.voiceChannelId !== 'string'
+                ) {
                     ack?.({ allowed: false });
                     return;
                 }
@@ -335,6 +414,33 @@ export class MultiInstanceService {
                         req.guildId,
                         req.interactionId,
                         req.voiceChannelId,
+                        socket.id,
+                    ),
+                });
+            },
+        );
+
+        socket.on(
+            'interaction:confirmActive',
+            (
+                req: InteractionConfirmActiveRequest,
+                ack?: (res: InteractionConfirmActiveResponse) => void,
+            ): void => {
+                if (
+                    !this.isActiveSocketForInstance(registeredId, socket) ||
+                    !isRecord(req) ||
+                    typeof req.interactionId !== 'string'
+                ) {
+                    ack?.({ active: false });
+                    return;
+                }
+                const entry = this.activeInteractions.get(req.interactionId);
+                ack?.({
+                    active: Boolean(
+                        entry &&
+                            entry.instanceId === registeredId &&
+                            entry.socketId === socket.id &&
+                            entry.expiresAt > Date.now(),
                     ),
                 });
             },
@@ -359,7 +465,15 @@ export class MultiInstanceService {
             'web:playbackEvent',
             (payload: WebPlaybackEventPayload): void => {
                 if (!this.isActiveSocketForInstance(registeredId, socket)) return;
-                this.handleWebPlaybackEvent(registeredId, payload);
+                if (
+                    !isRecord(payload) ||
+                    typeof payload.guildId !== 'string' ||
+                    typeof payload.event !== 'string' ||
+                    (payload.args !== undefined && !Array.isArray(payload.args))
+                ) {
+                    return;
+                }
+                void this.handleWebPlaybackEvent(registeredId, payload);
             },
         );
 
@@ -369,7 +483,13 @@ export class MultiInstanceService {
                 req: WebAllocationCheckRequest,
                 ack?: (res: WebAllocationCheckResponse) => void,
             ): void => {
-                if (!this.isActiveSocketForInstance(registeredId, socket)) {
+                if (
+                    !this.isActiveSocketForInstance(registeredId, socket) ||
+                    !isRecord(req) ||
+                    typeof req.guildId !== 'string' ||
+                    (typeof req.allocationId !== 'string' &&
+                        typeof req.dispatchId !== 'string')
+                ) {
                     ack?.({ held: false });
                     return;
                 }
@@ -378,6 +498,7 @@ export class MultiInstanceService {
                         registeredId,
                         req.guildId,
                         req.allocationId,
+                        req.dispatchId,
                         Boolean(req.commit),
                     ),
                 });
@@ -391,6 +512,7 @@ export class MultiInstanceService {
                 const affectedGuilds = [...current.guildIds];
                 this.instances.delete(registeredId);
                 this.clearAllocationsForInstance(registeredId);
+                this.revokeSocketOwnership(socket.id);
                 this.scheduleInstancesBroadcastForGuilds(affectedGuilds);
                 logger.warn({
                     message: `Secondary instance '${registeredId}' (${current.botTag}) disconnected.`,
@@ -400,11 +522,29 @@ export class MultiInstanceService {
         });
     }
 
+    private revokeSocketOwnership(socketId: string): void {
+        for (const [interactionId, entry] of this.activeInteractions) {
+            if (entry.socketId === socketId) {
+                this.activeInteractions.delete(interactionId);
+            }
+        }
+        for (const [messageId, entry] of this.messageOwners) {
+            if (entry.socketId === socketId) {
+                this.messageOwners.delete(messageId);
+            }
+        }
+    }
+
     private handleRegister(
         socket: Socket,
         payload: InstanceRegistration,
     ): InstanceRegistrationAck {
-        if (!payload?.instanceId || !payload.botUserId) {
+        if (
+            typeof payload.instanceId !== 'string' ||
+            !payload.instanceId ||
+            typeof payload.botUserId !== 'string' ||
+            !payload.botUserId
+        ) {
             return { ok: false, error: 'Missing instanceId or botUserId' };
         }
         if (payload.instanceId === this.config.id) {
@@ -441,31 +581,52 @@ export class MultiInstanceService {
                 };
             }
         }
+        const guildIds = Array.isArray(payload.guildIds)
+            ? payload.guildIds.filter(
+                  (id): id is Snowflake => typeof id === 'string',
+              )
+            : [];
         const voiceChannels = new Map<Snowflake, Snowflake>(
-            Object.entries(payload.voiceChannels ?? {}),
+            isRecord(payload.voiceChannels)
+                ? (Object.entries(payload.voiceChannels).filter(
+                      (entry): entry is [Snowflake, Snowflake] =>
+                          typeof entry[0] === 'string' &&
+                          typeof entry[1] === 'string',
+                  ) as Array<[Snowflake, Snowflake]>)
+                : [],
         );
         this.instanceBotBindings.set(payload.instanceId, payload.botUserId);
         this.instances.set(payload.instanceId, {
             instanceId: payload.instanceId,
             botUserId: payload.botUserId,
-            botTag: payload.botTag,
+            botTag: typeof payload.botTag === 'string' ? payload.botTag : '',
             socket,
-            guildIds: new Set(payload.guildIds ?? []),
+            guildIds: new Set(guildIds),
             voiceChannels,
         });
-        this.scheduleInstancesBroadcastForGuilds(payload.guildIds ?? []);
+        this.scheduleInstancesBroadcastForGuilds(guildIds);
         logger.info({
-            message: `Registered secondary instance '${payload.instanceId}' (${payload.botTag}, ${payload.guildIds.length} guild(s)).`,
+            message: `Registered secondary instance '${payload.instanceId}' (${payload.botTag}, ${guildIds.length} guild(s)).`,
             label: 'MultiInstance',
         });
         const smartQueueVersions: Record<Snowflake, number> = {};
-        for (const guildId of payload.guildIds ?? []) {
-            const ver = this.smartQueueVersions.get(guildId);
-            if (ver !== undefined) {
-                smartQueueVersions[guildId] = ver;
+        const stayVersions: Record<Snowflake, number> = {};
+        for (const guildId of guildIds) {
+            const sqVer = this.smartQueueVersions.get(guildId);
+            if (sqVer !== undefined) {
+                smartQueueVersions[guildId] = sqVer;
+            }
+            const stayVer = this.stayVersions.get(guildId);
+            if (stayVer !== undefined) {
+                stayVersions[guildId] = stayVer;
             }
         }
-        return { ok: true, smartQueueVersions };
+        return {
+            ok: true,
+            coordinatorGeneration: this.coordinatorGeneration,
+            smartQueueVersions,
+            stayVersions,
+        };
     }
 
     private handleVoiceUpdate(
@@ -474,12 +635,19 @@ export class MultiInstanceService {
     ): void {
         const entry = this.instances.get(instanceId);
         if (!entry) return;
+        const alloc = this.pendingAllocations.get(
+            `${instanceId}:${payload.guildId}`,
+        );
         if (payload.channelId) {
             entry.voiceChannels.set(payload.guildId, payload.channelId);
+            // Keep same-channel co-owned Web Add holders active so concurrent adds can commit
+            if (!alloc || alloc.voiceChannelId !== payload.channelId) {
+                this.releaseAllocation(instanceId, payload.guildId);
+            }
         } else {
             entry.voiceChannels.delete(payload.guildId);
+            this.releaseAllocation(instanceId, payload.guildId);
         }
-        this.releaseAllocation(instanceId, payload.guildId);
         this.scheduleInstancesBroadcast(payload.guildId);
     }
 
@@ -501,10 +669,15 @@ export class MultiInstanceService {
 
     private handleInteractionComplete(
         instanceId: string,
+        socket: Socket,
         payload: InteractionCompletePayload,
     ): void {
         const entry = this.activeInteractions.get(payload.interactionId);
-        if (!entry || entry.instanceId !== instanceId) {
+        if (
+            !entry ||
+            entry.instanceId !== instanceId ||
+            entry.socketId !== socket.id
+        ) {
             return;
         }
         if (payload.guildId) {
@@ -521,6 +694,7 @@ export class MultiInstanceService {
             });
             void this.sendFailedInteractionFallback(
                 instanceId,
+                socket.id,
                 payload.interactionId,
             );
         }
@@ -528,10 +702,17 @@ export class MultiInstanceService {
 
     private async sendFailedInteractionFallback(
         instanceId: string,
+        socketId: string,
         interactionId: Snowflake,
     ): Promise<void> {
         const entry = this.activeInteractions.get(interactionId);
-        if (!entry || entry.instanceId !== instanceId) return;
+        if (
+            !entry ||
+            entry.instanceId !== instanceId ||
+            entry.socketId !== socketId
+        ) {
+            return;
+        }
         const interaction = entry.interaction;
         if (interaction.isAutocomplete()) return;
         const status = interaction as unknown as {
@@ -569,11 +750,19 @@ export class MultiInstanceService {
         if (!this.isActiveSocketForInstance(instanceId, socket)) {
             return { ok: false, error: 'Instance is not registered' };
         }
+        if (
+            !isRecord(req) ||
+            typeof req.op !== 'string' ||
+            typeof req.key !== 'string' ||
+            typeof req.item !== 'string'
+        ) {
+            return { ok: false, error: 'Invalid data proxy request' };
+        }
         const entry = this.instances.get(instanceId);
-        if (!entry || typeof req?.key !== 'string' || !entry.guildIds.has(req.key)) {
+        if (!entry || !(await this.isBotVerifiedInGuild(entry, req.key))) {
             return {
                 ok: false,
-                error: 'Instance does not have access to requested guild',
+                error: 'Instance does not have verified access to requested guild',
             };
         }
         try {
@@ -615,7 +804,7 @@ export class MultiInstanceService {
         const msg = extractMessageFromResult(result);
         if (msg?.id) {
             entry.messages.set(msg.id, msg);
-            this.recordMessageOwner(msg.id, entry.instanceId);
+            this.recordMessageOwner(msg.id, entry.instanceId, entry.socketId);
             return msg;
         }
         if (result instanceof InteractionResponse && hasComponents) {
@@ -624,7 +813,11 @@ export class MultiInstanceService {
                 .then((fetched): void => {
                     if (fetched?.id) {
                         entry.messages.set(fetched.id, fetched);
-                        this.recordMessageOwner(fetched.id, entry.instanceId);
+                        this.recordMessageOwner(
+                            fetched.id,
+                            entry.instanceId,
+                            entry.socketId,
+                        );
                     }
                 })
                 .catch((): void => undefined);
@@ -640,11 +833,18 @@ export class MultiInstanceService {
         if (!this.isActiveSocketForInstance(instanceId, socket)) {
             return { ok: false, error: 'Instance is not registered' };
         }
+        if (
+            !isRecord(req) ||
+            typeof req.interactionId !== 'string' ||
+            typeof req.action !== 'string'
+        ) {
+            return { ok: false, error: 'Invalid interaction action request' };
+        }
         const entry = this.activeInteractions.get(req.interactionId);
         if (!entry) {
             return { ok: false, error: 'Interaction not found or expired' };
         }
-        if (entry.instanceId !== instanceId) {
+        if (entry.instanceId !== instanceId || entry.socketId !== socket.id) {
             return { ok: false, error: 'Instance does not own this interaction' };
         }
         try {
@@ -1035,7 +1235,19 @@ export class MultiInstanceService {
         guildId: Snowflake,
         interactionId: Snowflake,
         voiceChannelId: Snowflake,
+        socketId?: string,
     ): boolean {
+        if (instanceId !== this.config.id) {
+            const active = this.activeInteractions.get(interactionId);
+            if (
+                !active ||
+                active.instanceId !== instanceId ||
+                (socketId && active.socketId !== socketId) ||
+                active.expiresAt <= Date.now()
+            ) {
+                return false;
+            }
+        }
         if (
             this.findConnectedInstanceInVoiceChannel(guildId, voiceChannelId) ===
             instanceId
@@ -1100,19 +1312,24 @@ export class MultiInstanceService {
         return false;
     }
 
-    private getMessageOwner(messageId: Snowflake): string | null {
+    private getMessageOwner(messageId: Snowflake): MessageOwnerEntry | null {
         const entry = this.messageOwners.get(messageId);
         if (!entry) return null;
         if (entry.expiresAt <= Date.now()) {
             this.messageOwners.delete(messageId);
             return null;
         }
-        return entry.instanceId;
+        return entry;
     }
 
-    public recordMessageOwner(messageId: Snowflake, instanceId: string): void {
+    public recordMessageOwner(
+        messageId: Snowflake,
+        instanceId: string,
+        socketId?: string,
+    ): void {
         this.messageOwners.set(messageId, {
             instanceId,
+            socketId,
             expiresAt: Date.now() + MESSAGE_OWNER_TTL_MS,
         });
     }
@@ -1131,9 +1348,10 @@ export class MultiInstanceService {
         }
         const owner = this.getMessageOwner(messageId);
         if (!owner) return null;
-        if (owner === this.config.id) return { kind: 'local' };
-        if (this.instances.has(owner)) {
-            return { kind: 'remote', instanceId: owner };
+        if (owner.instanceId === this.config.id) return { kind: 'local' };
+        const inst = this.instances.get(owner.instanceId);
+        if (inst && (!owner.socketId || inst.socket.id === owner.socketId)) {
+            return { kind: 'remote', instanceId: owner.instanceId };
         }
         return null;
     }
@@ -1148,13 +1366,58 @@ export class MultiInstanceService {
             return { kind: 'local' };
         }
 
-        const messageRoute = this.resolveMessageBoundRoute(interaction);
-        if (messageRoute) return messageRoute;
-
         const userVoiceChannelId =
             interaction.member instanceof GuildMember
                 ? interaction.member.voice.channelId
                 : null;
+
+        const messageRoute = this.resolveMessageBoundRoute(interaction);
+        if (messageRoute) {
+            if (
+                userVoiceChannelId &&
+                interaction.isButton() &&
+                interaction.customId.startsWith('search:add')
+            ) {
+                const targetId =
+                    messageRoute.kind === 'local'
+                        ? this.config.id
+                        : messageRoute.instanceId;
+                const alreadyInChannel =
+                    this.findConnectedInstanceInVoiceChannel(
+                        interaction.guildId,
+                        userVoiceChannelId,
+                    ) === targetId;
+                if (!alreadyInChannel) {
+                    const pendingForChannel =
+                        this.findPendingAllocationForChannel(
+                            interaction.guildId,
+                            userVoiceChannelId,
+                        );
+                    const canReserve =
+                        targetId === this.config.id
+                            ? !this.isMainOccupiedInGuild(interaction.guildId) ||
+                              pendingForChannel?.instanceId === this.config.id
+                            : this.isSecondaryCandidateFree(
+                                  targetId,
+                                  interaction.guildId,
+                              ) || pendingForChannel?.instanceId === targetId;
+                    if (canReserve) {
+                        this.reserveAllocation(
+                            targetId,
+                            interaction.guildId,
+                            userVoiceChannelId,
+                            interaction.id,
+                        );
+                        if (targetId === this.config.id) {
+                            this.localActiveInteractions.add(interaction.id);
+                            return { kind: 'local', allocationId: interaction.id };
+                        }
+                    }
+                }
+            }
+            return messageRoute;
+        }
+
         if (!userVoiceChannelId) {
             return { kind: 'local' };
         }
@@ -1235,6 +1498,7 @@ export class MultiInstanceService {
         this.activeInteractions.set(interaction.id, {
             interaction,
             instanceId,
+            socketId: target.socket.id,
             messages: new Map(),
             expiresAt: Date.now() + INTERACTION_TTL_MS,
         });
@@ -1330,32 +1594,47 @@ export class MultiInstanceService {
 
     private async reconcileGuildStayFromSecondary(
         guildId: Snowflake,
-        enabled: boolean,
         sourceInstanceId: string,
     ): Promise<void> {
+        const version = (this.stayVersions.get(guildId) ?? 0) + 1;
+        this.stayVersions.set(guildId, version);
         try {
-            const stayChannelId = enabled
-                ? ((await data.guild.get<Snowflake>(
-                      guildId,
-                      'settings.stay.channel',
-                  )) ?? null)
-                : null;
-            const mainPlayer = this.client.music?.players.cache.get(guildId);
-            const rawGuild = this.client.guilds.cache.get(guildId);
-            if (mainPlayer && rawGuild) {
-                const wrapped = await QuaverGuild.wrap(rawGuild);
-                mainPlayer.reconcileStayTimeout(
-                    wrapped,
-                    enabled,
-                    stayChannelId,
+            await withGuildStayLock(guildId, async (): Promise<void> => {
+                if (this.stayVersions.get(guildId) !== version) return;
+                const persistedEnabled = Boolean(
+                    await data.guild.get<boolean>(
+                        guildId,
+                        'settings.stay.enabled',
+                    ),
                 );
-            }
-            this.broadcastStayUpdate(
-                guildId,
-                enabled,
-                stayChannelId,
-                sourceInstanceId,
-            );
+                const stayChannelId = persistedEnabled
+                    ? ((await data.guild.get<Snowflake>(
+                          guildId,
+                          'settings.stay.channel',
+                      )) ?? null)
+                    : null;
+                const mainPlayer = this.client.music?.players.cache.get(guildId);
+                const rawGuild = this.client.guilds.cache.get(guildId);
+                const wrapped =
+                    mainPlayer && rawGuild
+                        ? await QuaverGuild.wrap(rawGuild)
+                        : null;
+                if (this.stayVersions.get(guildId) !== version) return;
+                if (mainPlayer && wrapped) {
+                    mainPlayer.reconcileStayTimeout(
+                        wrapped,
+                        persistedEnabled,
+                        stayChannelId,
+                    );
+                }
+                this.broadcastStayUpdate(
+                    guildId,
+                    persistedEnabled,
+                    stayChannelId,
+                    sourceInstanceId,
+                    version,
+                );
+            });
         } catch (error) {
             logger.warn({
                 message: `Failed reconciling guild Stay timers for guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1364,15 +1643,17 @@ export class MultiInstanceService {
         }
     }
 
-    private handleWebPlaybackEvent(
+    private async handleWebPlaybackEvent(
         instanceId: string,
         payload: WebPlaybackEventPayload,
-    ): void {
+    ): Promise<void> {
         if (!settings.features.web.enabled) return;
         if (!payload?.guildId || !payload.event) return;
-        const entry = this.instances.get(instanceId);
-        if (!entry || !entry.guildIds.has(payload.guildId)) return;
         if (!shouldSecondaryForwardWebEvent(payload.event)) return;
+        const entry = this.instances.get(instanceId);
+        if (!entry || !(await this.isBotVerifiedInGuild(entry, payload.guildId))) {
+            return;
+        }
         const room = isGuildWideWebEvent(payload.event)
             ? getGuildWebRoom(payload.guildId)
             : getPlayerWebRoom(payload.guildId, instanceId);
@@ -1384,7 +1665,6 @@ export class MultiInstanceService {
             if (typeof firstArg?.enabled === 'boolean') {
                 void this.reconcileGuildStayFromSecondary(
                     payload.guildId,
-                    firstArg.enabled,
                     instanceId,
                 );
             }
@@ -1591,25 +1871,54 @@ export class MultiInstanceService {
     private checkOrCommitWebAllocation(
         instanceId: string,
         guildId: Snowflake,
-        allocationId: Snowflake,
-        commit: boolean,
+        allocationId?: Snowflake,
+        dispatchId?: Snowflake,
+        commit = false,
     ): boolean {
-        const dispatch = this.activeWebDispatches.get(allocationId);
+        const dispatchKey = dispatchId ?? allocationId;
+        const dispatch = dispatchKey
+            ? this.activeWebDispatches.get(dispatchKey)
+            : undefined;
         if (dispatch?.aborted) return false;
-        if (!this.isAllocationHeld(instanceId, guildId, allocationId)) {
-            return false;
+        if (allocationId) {
+            if (!this.isAllocationHeld(instanceId, guildId, allocationId)) {
+                return false;
+            }
+            if (commit) {
+                const entry = this.pendingAllocations.get(
+                    `${instanceId}:${guildId}`,
+                );
+                if (!entry) return false;
+                entry.committingHolders.add(allocationId);
+                entry.expiresAt = Math.max(
+                    entry.expiresAt,
+                    Date.now() + WEB_COMMIT_GRACE_MS,
+                );
+                dispatch?.markCommitting();
+            }
+            return true;
         }
-        if (commit) {
-            const entry = this.pendingAllocations.get(`${instanceId}:${guildId}`);
-            if (!entry) return false;
-            entry.committingHolders.add(allocationId);
-            entry.expiresAt = Math.max(
-                entry.expiresAt,
-                Date.now() + WEB_COMMIT_GRACE_MS,
-            );
-            dispatch?.markCommitting();
+        if (dispatchId && dispatch) {
+            if (commit) {
+                dispatch.markCommitting();
+            }
+            return true;
         }
-        return true;
+        return false;
+    }
+
+    public confirmLocalWebAllocation(
+        guildId: Snowflake,
+        allocationId: Snowflake,
+        commit = false,
+    ): boolean {
+        return this.checkOrCommitWebAllocation(
+            this.config.id,
+            guildId,
+            allocationId,
+            undefined,
+            commit,
+        );
     }
 
     public dispatchWebUpdate(
@@ -1622,8 +1931,13 @@ export class MultiInstanceService {
         }
         const timeoutMs = req.timeoutMs ?? this.config.requestTimeoutMs;
         const deadlineAt = Date.now() + timeoutMs;
+        const dispatchId =
+            req.dispatchId ??
+            req.allocationId ??
+            `web-disp:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
         const payload: WebUpdateRequest = {
             ...req,
+            dispatchId,
             timeoutMs,
             deadlineAt,
         };
@@ -1635,9 +1949,7 @@ export class MultiInstanceService {
 
             const cleanup = (): void => {
                 clearTimeout(timer);
-                if (allocationId) {
-                    this.activeWebDispatches.delete(allocationId);
-                }
+                this.activeWebDispatches.delete(dispatchId);
             };
 
             const finish = (res: WebUpdateResponse): void => {
@@ -1653,12 +1965,12 @@ export class MultiInstanceService {
                     // Worker is actively committing; grant one bounded grace window
                     committing = false;
                     timer = setTimeout((): void => {
-                        if (dispatch) dispatch.aborted = true;
-                        finish({ status: 'error-generic' });
+                        dispatch.aborted = true;
+                        finish({ status: 'error-unknown-outcome' });
                     }, WEB_COMMIT_GRACE_MS);
                     return;
                 }
-                if (dispatch) dispatch.aborted = true;
+                dispatch.aborted = true;
                 if (allocationId) {
                     this.releaseAllocationForInteraction(
                         instanceId,
@@ -1669,17 +1981,13 @@ export class MultiInstanceService {
                 finish({ status: 'error-generic' });
             };
 
-            const dispatch: ActiveWebDispatch | null = allocationId
-                ? {
-                      aborted: false,
-                      markCommitting: (): void => {
-                          committing = true;
-                      },
-                  }
-                : null;
-            if (allocationId && dispatch) {
-                this.activeWebDispatches.set(allocationId, dispatch);
-            }
+            const dispatch: ActiveWebDispatch = {
+                aborted: false,
+                markCommitting: (): void => {
+                    committing = true;
+                },
+            };
+            this.activeWebDispatches.set(dispatchId, dispatch);
 
             timer = setTimeout(onTimeout, timeoutMs);
 
@@ -1690,7 +1998,11 @@ export class MultiInstanceService {
                     payload,
                     (err: Error | null, res?: WebUpdateResponse): void => {
                         if (err) {
-                            finish({ status: 'error-generic' });
+                            finish({
+                                status: committing
+                                    ? 'error-unknown-outcome'
+                                    : 'error-generic',
+                            });
                             return;
                         }
                         finish(res ?? { status: 'error-generic' });
@@ -1824,7 +2136,12 @@ export class MultiInstanceService {
     ): number {
         const version = (this.smartQueueVersions.get(guildId) ?? 0) + 1;
         this.smartQueueVersions.set(guildId, version);
-        const payload: SmartQueueSyncPayload = { guildId, enabled, version };
+        const payload: SmartQueueSyncPayload = {
+            guildId,
+            enabled,
+            version,
+            generation: this.coordinatorGeneration,
+        };
         for (const entry of this.instances.values()) {
             if (entry.guildIds.has(guildId)) {
                 entry.socket.emit('settings:smartQueue', payload);
@@ -1838,8 +2155,25 @@ export class MultiInstanceService {
         enabled: boolean,
         channelId: Snowflake | null,
         excludeInstanceId?: string,
+        expectedVersion?: number,
     ): void {
-        const payload: StaySyncPayload = { guildId, enabled, channelId };
+        let version: number;
+        if (expectedVersion !== undefined) {
+            if ((this.stayVersions.get(guildId) ?? 0) !== expectedVersion) {
+                return;
+            }
+            version = expectedVersion;
+        } else {
+            version = (this.stayVersions.get(guildId) ?? 0) + 1;
+            this.stayVersions.set(guildId, version);
+        }
+        const payload: StaySyncPayload = {
+            guildId,
+            enabled,
+            channelId,
+            version,
+            generation: this.coordinatorGeneration,
+        };
         for (const entry of this.instances.values()) {
             if (
                 entry.instanceId !== excludeInstanceId &&
@@ -1907,5 +2241,6 @@ export class MultiInstanceService {
         this.activeInteractions.clear();
         this.messageOwners.clear();
         this.smartQueueVersions.clear();
+        this.stayVersions.clear();
     }
 }

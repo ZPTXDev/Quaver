@@ -14,6 +14,22 @@ const GUILD_WIDE_WEB_EVENTS = new Set([
     'instancesUpdate',
 ]);
 
+const SECONDARY_FORWARDABLE_PLAYER_EVENTS = new Set([
+    'channelUpdate',
+    'filterUpdate',
+    'intervalTrackUpdate',
+    'loopUpdate',
+    'pauseTimeoutUpdate',
+    'pauseUpdate',
+    'playerDisconnect',
+    'queueUpdate',
+    'sessionLogUpdate',
+    'shuffleUpdate',
+    'textChannelUpdate',
+    'timeoutUpdate',
+    'volumeUpdate',
+]);
+
 const SECONDARY_FORWARDABLE_GUILD_EVENTS = new Set([
     'stayFeatureUpdate',
     'smartQueueFeatureUpdate',
@@ -42,7 +58,7 @@ export function isGuildWideWebEvent(event: string): boolean {
 
 export function shouldSecondaryForwardWebEvent(event: string): boolean {
     return (
-        !GUILD_WIDE_WEB_EVENTS.has(event) ||
+        SECONDARY_FORWARDABLE_PLAYER_EVENTS.has(event) ||
         SECONDARY_FORWARDABLE_GUILD_EVENTS.has(event)
     );
 }

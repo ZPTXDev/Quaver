@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto';
 const MAX_ENCODED_ID_LENGTH = 64;
 
 /**
- * Injective, bounded, filename-safe encoding for instance IDs so distinct IDs
- * never collapse to the same filename or exceed filesystem filename limits.
+ * Injective, bounded, case-insensitive-safe, filename-safe encoding for instance IDs
+ * so distinct IDs (including case-only differences) never collapse to the same filename
+ * or exceed filesystem filename limits.
  */
 export function encodeInstanceId(id: string): string {
     const encoded = id.replace(
-        /[^a-zA-Z0-9-]/g,
+        /[^a-z0-9-]/g,
         (ch): string => `_${ch.codePointAt(0)!.toString(16)}_`,
     );
     if (encoded.length <= MAX_ENCODED_ID_LENGTH) {

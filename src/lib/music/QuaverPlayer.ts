@@ -6,6 +6,7 @@ import {
 } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
+import { withGuildStayLock } from '#src/lib/multiInstance/smartQueueLock';
 import { updateHandler } from '#src/lib/state';
 import { buildMessageOptions, getTrackMarkdownLocaleString, type QuaverChannels, type QuaverSong, settings, } from '#src/lib/util';
 import { LoopType, QuaverQueue } from './QuaverQueue';
@@ -151,6 +152,7 @@ export class QuaverPlayer<
         serverMute?: boolean;
         serverDeaf?: boolean;
     } = {};
+    restoredFromResumedSession?: boolean;
     // overriding native queue type
     queue!: QuaverQueue;
     memory: {
@@ -452,21 +454,36 @@ export class QuaverPlayer<
         if (!this.queue.channel?.id) {
             return PlayerResponse.QueueChannelMissing;
         }
-        this.logSessionEvent('STAY', actor, enabled ? 'ENABLED' : 'DISABLED');
-        await guild.settings.set('stay.enabled', enabled);
-        const stayChannelId = enabled ? this.voice.channelId : null;
-        if (enabled) {
-            await guild.settings.set('stay.channel', this.voice.channelId);
-            await guild.settings.set('stay.text', this.queue.channel.id);
-        }
-        this.reconcileStayTimeout(guild, enabled, stayChannelId);
-        guild.sendWebUpdate('stayFeatureUpdate', { enabled });
-        this.client.multiInstanceService?.broadcastStayUpdate(
-            guild.id,
-            enabled,
-            stayChannelId,
+        return withGuildStayLock(
+            this.guild.id,
+            async (): Promise<PlayerResponse> => {
+                this.logSessionEvent(
+                    'STAY',
+                    actor,
+                    enabled ? 'ENABLED' : 'DISABLED',
+                );
+                await guild.settings.set('stay.enabled', enabled);
+                const stayChannelId = enabled ? this.voice.channelId : null;
+                if (enabled) {
+                    await guild.settings.set(
+                        'stay.channel',
+                        this.voice.channelId,
+                    );
+                    await guild.settings.set(
+                        'stay.text',
+                        this.queue.channel.id,
+                    );
+                }
+                this.reconcileStayTimeout(guild, enabled, stayChannelId);
+                guild.sendWebUpdate('stayFeatureUpdate', { enabled });
+                this.client.multiInstanceService?.broadcastStayUpdate(
+                    guild.id,
+                    enabled,
+                    stayChannelId,
+                );
+                return PlayerResponse.Success;
+            },
         );
-        return PlayerResponse.Success;
     }
 
     /**
@@ -604,8 +621,20 @@ export class QuaverPlayer<
         actor?: { id: string; tag: string } | string | null,
     ): Promise<PlayerResponse> {
         const guild = await QuaverGuild.wrap(this.guild);
-        if (await guild.settings.get('stay.enabled') && await guild.features.isFeatureActive('stay')) {
-            return PlayerResponse.FeatureConflict;
+        if (
+            (await guild.settings.get('stay.enabled')) &&
+            (await guild.features.isFeatureActive('stay'))
+        ) {
+            const stayChannelId =
+                await guild.settings.get<Snowflake>('stay.channel');
+            const currentChannelId = this.voice.channelId ?? channelId;
+            if (
+                !stayChannelId ||
+                !currentChannelId ||
+                currentChannelId === stayChannelId
+            ) {
+                return PlayerResponse.FeatureConflict;
+            }
         }
         this.logSessionEvent('DISCONNECT', actor);
         clearTimeout(this.timeout.standard);

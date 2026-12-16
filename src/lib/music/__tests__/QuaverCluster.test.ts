@@ -256,6 +256,41 @@ describe('QuaverNode, QuaverPlayerManager, ClusterPlayerManager, and QuaverClust
         expect(restoredResumed.effects.has('bassboost')).toBe(true);
 
         expect(await manager.fetch('g-1')).toBe(restoredResumed);
+
+        const origPlayerFn = manager.node.ws.session!.player;
+        manager.cache.clear();
+        manager.node.ws.session!.player = vi.fn((guildId: string) => ({
+            ...origPlayerFn(guildId),
+            fetchOrNull: vi.fn(async () => null),
+        })) as any;
+        try {
+            const fallbackFresh = await manager.createFromJSON(
+                guild,
+                snapshot,
+                true,
+            );
+            expect(fallbackFresh.restoredFromResumedSession).toBe(false);
+            expect(fallbackFresh.memory.bassboost).toBe(true);
+        } finally {
+            manager.node.ws.session!.player = origPlayerFn;
+        }
+
+        manager.cache.clear();
+        const failingGuild = {
+            ...guild,
+            channels: {
+                cache: new Collection(),
+                fetch: vi.fn(async () => {
+                    throw new Error('Channel fetch failed');
+                }),
+            },
+        };
+        await expect(
+            manager.createFromJSON(failingGuild, snapshot, false),
+        ).rejects.toThrow('Channel fetch failed');
+        expect(manager.cache.has('g-1')).toBe(false);
+
+        manager.cache.set('g-1', restoredResumed);
         session.players.mockResolvedValueOnce([
             {
                 guildId: 'g-1',

@@ -145,67 +145,36 @@ export class PlaybackLogicHandler {
                 return;
             }
             case 'smartqueue': {
-                const smartQueue =
-                    (await guild.settings.get<boolean>('smartqueue')) ?? false;
-                if (!smartQueue) {
-                    if (!settings.features.smartqueue.enabled) {
-                        await interaction.replyHandler.reply(
-                            guild.locale('FEATURE.DISABLED.DEFAULT'),
-                            { type: MessageOptionsBuilderType.Error },
-                        );
-                        return;
-                    }
-                    const whitelisted =
-                        await guild.features.checkWhitelisted('smartqueue');
-                    if (
-                        whitelisted === WhitelistStatus.NotWhitelisted ||
-                        whitelisted === WhitelistStatus.Expired
-                    ) {
-                        if (
-                            settings.features.smartqueue.premium &&
-                            settings.premiumEnabled
-                        ) {
-                            const premiumURL = getPremiumURL(guild.id);
-                            if (premiumURL) {
-                                await interaction.replyHandler.reply(
-                                    new ContainerBuilder()
-                                        .addTextDisplayComponents(
-                                            guild.builders.textDisplayLocale(
-                                                'FEATURE.NO_PERMISSION.PREMIUM',
-                                            ),
-                                        )
-                                        .addActionRowComponents(
-                                            new ActionRowBuilder<ButtonBuilder>().setComponents(
-                                                guild.builders
-                                                    .buttonLocale(
-                                                        'MISC.GET_PREMIUM',
-                                                    )
-                                                    .setStyle(ButtonStyle.Link)
-                                                    .setURL(premiumURL),
-                                            ),
-                                        ),
-                                    { type: MessageOptionsBuilderType.Error },
-                                );
-                                return;
-                            }
-                        }
-                        await interaction.replyHandler.reply(
-                            guild.locale('FEATURE.NO_PERMISSION.DEFAULT'),
-                            { type: MessageOptionsBuilderType.Error },
-                        );
-                        return;
-                    }
-                }
-                await withGuildSmartQueueLock(
+                const outcome = await withGuildSmartQueueLock(
                     guild.id,
-                    async (): Promise<void> => {
+                    async (): Promise<
+                        'disabled' | 'not_whitelisted' | 'updated'
+                    > => {
                         const currentSmartQueue =
                             (await guild.settings.get<boolean>('smartqueue')) ??
                             false;
                         const nextSmartQueue = !currentSmartQueue;
+                        if (nextSmartQueue) {
+                            if (!settings.features.smartqueue.enabled) {
+                                return 'disabled';
+                            }
+                            const whitelisted =
+                                await guild.features.checkWhitelisted(
+                                    'smartqueue',
+                                );
+                            if (
+                                whitelisted === WhitelistStatus.NotWhitelisted ||
+                                whitelisted === WhitelistStatus.Expired
+                            ) {
+                                return 'not_whitelisted';
+                            }
+                        }
                         await guild.settings.set('smartqueue', nextSmartQueue);
                         const player = await guild.getPlayer();
-                        if (player && player.memory.alternate !== nextSmartQueue) {
+                        if (
+                            player &&
+                            player.memory.alternate !== nextSmartQueue
+                        ) {
                             const altRes = await player.setAlternate(
                                 nextSmartQueue,
                                 interaction.user,
@@ -224,8 +193,51 @@ export class PlaybackLogicHandler {
                             guild.id,
                             nextSmartQueue,
                         );
+                        return 'updated';
                     },
                 );
+                if (outcome === 'disabled') {
+                    await interaction.replyHandler.reply(
+                        guild.locale('FEATURE.DISABLED.DEFAULT'),
+                        { type: MessageOptionsBuilderType.Error },
+                    );
+                    return;
+                }
+                if (outcome === 'not_whitelisted') {
+                    if (
+                        settings.features.smartqueue.premium &&
+                        settings.premiumEnabled
+                    ) {
+                        const premiumURL = getPremiumURL(guild.id);
+                        if (premiumURL) {
+                            await interaction.replyHandler.reply(
+                                new ContainerBuilder()
+                                    .addTextDisplayComponents(
+                                        guild.builders.textDisplayLocale(
+                                            'FEATURE.NO_PERMISSION.PREMIUM',
+                                        ),
+                                    )
+                                    .addActionRowComponents(
+                                        new ActionRowBuilder<ButtonBuilder>().setComponents(
+                                            guild.builders
+                                                .buttonLocale(
+                                                    'MISC.GET_PREMIUM',
+                                                )
+                                                .setStyle(ButtonStyle.Link)
+                                                .setURL(premiumURL),
+                                        ),
+                                    ),
+                                { type: MessageOptionsBuilderType.Error },
+                            );
+                            return;
+                        }
+                    }
+                    await interaction.replyHandler.reply(
+                        guild.locale('FEATURE.NO_PERMISSION.DEFAULT'),
+                        { type: MessageOptionsBuilderType.Error },
+                    );
+                    return;
+                }
                 await interaction.replyHandler.reply(
                     await SettingsRenderer.renderSubMenu(
                         await QuaverGuild.wrap(interaction.guild),

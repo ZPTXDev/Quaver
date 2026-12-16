@@ -328,9 +328,10 @@ export const SettingsSchema = z.object({
                 )
                 .optional(),
             secret: z.string().optional(),
-            // Remote secondary workers must connect to the main coordinator over https://
-            // so the shared secret is never transmitted in plaintext. Plaintext http://
-            // is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]).
+            // Remote secondary workers must connect to the main coordinator using an
+            // origin-only https:// URL (no path/query/hash) so the shared secret is
+            // never transmitted in plaintext and the Socket.IO namespace is preserved.
+            // Plaintext http:// is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]).
             mainUrl: z.url().optional(),
             namespace: z
                 .string()
@@ -381,7 +382,7 @@ export const SettingsSchema = z.object({
                 code: 'custom',
                 path: ['multiInstance', 'mainUrl'],
                 message:
-                    'Remote secondary workers must use an https:// mainUrl (http:// is only allowed for localhost/127.0.0.1/[::1]).',
+                    'Remote secondary workers must use an origin-only https:// mainUrl with no path, query, or fragment (http:// is only allowed for localhost/127.0.0.1/[::1]).',
             });
         }
         if (!mi.id) {
