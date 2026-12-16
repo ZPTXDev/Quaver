@@ -35,6 +35,8 @@ import type {
     PermissionCheckResponse,
     RoutingDecision,
     SmartQueueSyncPayload,
+    WebAllocationCheckRequest,
+    WebAllocationCheckResponse,
     WebGuildInstanceSummary,
     WebGuildSummaryEntry,
     WebGuildSummaryRequest,
@@ -245,6 +247,26 @@ export class MultiInstanceService {
             (payload: WebPlaybackEventPayload): void => {
                 if (!registeredId) return;
                 this.handleWebPlaybackEvent(registeredId, payload);
+            },
+        );
+
+        socket.on(
+            'web:checkAllocation',
+            (
+                req: WebAllocationCheckRequest,
+                ack?: (res: WebAllocationCheckResponse) => void,
+            ): void => {
+                if (!registeredId) {
+                    ack?.({ held: false });
+                    return;
+                }
+                ack?.({
+                    held: this.isAllocationHeld(
+                        registeredId,
+                        req.guildId,
+                        req.allocationId,
+                    ),
+                });
             },
         );
 
@@ -613,6 +635,13 @@ export class MultiInstanceService {
                 voiceChannelId,
             );
             if (!canConnect) continue;
+            const existingOwner = this.findInstanceInVoiceChannel(
+                guild.id,
+                voiceChannelId,
+            );
+            if (existingOwner) {
+                return existingOwner;
+            }
             if (!this.isSecondaryCandidateFree(candidate.instanceId, guild.id)) {
                 continue;
             }
@@ -1068,6 +1097,21 @@ export class MultiInstanceService {
         });
     }
 
+    private isAllocationHeld(
+        instanceId: string,
+        guildId: Snowflake,
+        allocationId: Snowflake,
+    ): boolean {
+        if (!allocationId) return false;
+        const entry = this.pendingAllocations.get(`${instanceId}:${guildId}`);
+        if (!entry) return false;
+        if (entry.expiresAt <= Date.now()) {
+            this.pendingAllocations.delete(`${instanceId}:${guildId}`);
+            return false;
+        }
+        return entry.ownerInteractionId === allocationId;
+    }
+
     public dispatchWebUpdate(
         instanceId: string,
         req: WebUpdateRequest,
@@ -1076,13 +1120,17 @@ export class MultiInstanceService {
         if (!target) {
             return Promise.resolve({ status: 'error-inactive-session' });
         }
+        const payload: WebUpdateRequest = {
+            ...req,
+            timeoutMs: req.timeoutMs ?? this.config.requestTimeoutMs,
+        };
         return new Promise<WebUpdateResponse>((resolve): void => {
             const timer = setTimeout((): void => {
                 resolve({ status: 'error-generic' });
             }, this.config.requestTimeoutMs);
             target.socket.emit(
                 'web:update',
-                req,
+                payload,
                 (res?: WebUpdateResponse): void => {
                     clearTimeout(timer);
                     resolve(res ?? { status: 'error-generic' });
@@ -1118,10 +1166,17 @@ export class MultiInstanceService {
             guild,
             voiceChannelId,
         );
-        if (
-            !canConnect ||
-            !this.isSecondaryCandidateFree(preferredInstanceId, guild.id)
-        ) {
+        if (!canConnect) {
+            return null;
+        }
+        const existingOwner = this.findInstanceInVoiceChannel(
+            guild.id,
+            voiceChannelId,
+        );
+        if (existingOwner) {
+            return existingOwner;
+        }
+        if (!this.isSecondaryCandidateFree(preferredInstanceId, guild.id)) {
             return null;
         }
         this.reserveAllocation(
@@ -1153,7 +1208,18 @@ export class MultiInstanceService {
                 preferredInstanceId,
                 allocationId,
             );
-            if (preferred) return { instanceId: preferred, allocationId };
+            if (preferred) {
+                return {
+                    instanceId: preferred,
+                    allocationId: this.isAllocationHeld(
+                        preferred,
+                        guild.id,
+                        allocationId,
+                    )
+                        ? allocationId
+                        : '',
+                };
+            }
         }
         const free = await this.findFreeInstanceForVoiceChannel(
             guild,
@@ -1161,7 +1227,12 @@ export class MultiInstanceService {
             allocationId,
         );
         if (!free) return null;
-        return { instanceId: free, allocationId };
+        return {
+            instanceId: free,
+            allocationId: this.isAllocationHeld(free, guild.id, allocationId)
+                ? allocationId
+                : '',
+        };
     }
 
     public releaseWebAllocation(

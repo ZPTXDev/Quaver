@@ -95,55 +95,148 @@ const CHANNEL_CHECK_EXEMPT = new Set<string>([
     UpdateItemType.Add,
 ]);
 
+export interface WebAddExecutionOptions {
+    expectedVoiceChannelId?: Snowflake;
+    allocationId?: Snowflake;
+    deadlineAt?: number;
+}
+
+const smartQueueLocks = new Map<Snowflake, Promise<void>>();
+
+async function withGuildSmartQueueLock<T>(
+    guildId: Snowflake,
+    fn: () => Promise<T>,
+): Promise<T> {
+    const previous = smartQueueLocks.get(guildId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve): void => {
+        release = resolve;
+    });
+    const tail = previous.then((): Promise<void> => current);
+    smartQueueLocks.set(guildId, tail);
+    await previous;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (smartQueueLocks.get(guildId) === tail) {
+            smartQueueLocks.delete(guildId);
+        }
+    }
+}
+
+function isPastDeadline(deadlineAt?: number): boolean {
+    return deadlineAt !== undefined && Date.now() >= deadlineAt;
+}
+
+async function resolveAddTracks(
+    client: QuaverClient,
+    guild: WrappedGuild,
+    userId: Snowflake,
+    query: string,
+): Promise<{ status: Response; tracks?: QuaverSong[] }> {
+    const result = await searchTracks(client, guild, query);
+    switch (result.loadType) {
+        case 'playlist':
+            return {
+                status: Response.Success,
+                tracks: result.data.tracks.map((t: QuaverSong): QuaverSong => {
+                    t.requesterId = userId;
+                    t.id = crypto.randomUUID();
+                    return t;
+                }),
+            };
+        case 'track':
+        case 'search': {
+            const track: QuaverSong =
+                result.loadType === 'search' ? result.data[0] : result.data;
+            if (!track) return { status: Response.NoResultsError };
+            track.requesterId = userId;
+            track.id = crypto.randomUUID();
+            return { status: Response.Success, tracks: [track] };
+        }
+        case 'empty':
+            return { status: Response.NoResultsError };
+        case 'error':
+        default:
+            return { status: Response.GenericError };
+    }
+}
+
+async function verifyAddBeforeMutation(
+    client: QuaverClient,
+    guild: WrappedGuild,
+    member: GuildMember,
+    options?: WebAddExecutionOptions,
+): Promise<Response> {
+    if (isPastDeadline(options?.deadlineAt)) return Response.GenericError;
+    if (options?.allocationId && client.multiInstanceWorker) {
+        const held = await client.multiInstanceWorker.confirmWebAllocation(
+            guild.id,
+            options.allocationId,
+        );
+        if (!held) return Response.GenericError;
+    }
+    if (
+        options?.expectedVoiceChannelId &&
+        member.voice.channelId !== options.expectedVoiceChannelId
+    ) {
+        return Response.ChannelMismatchError;
+    }
+    return Response.Success;
+}
+
 async function handleAddUpdate(
     client: QuaverClient,
     guild: WrappedGuild,
     user: WebActorUser,
     query: string,
+    options?: WebAddExecutionOptions,
 ): Promise<Response> {
-    const member = await guild.members.fetch(user.id);
+    if (isPastDeadline(options?.deadlineAt)) return Response.GenericError;
+    const member = (await guild.members.fetch(user.id)) as GuildMember;
+    if (
+        options?.expectedVoiceChannelId &&
+        member.voice.channelId !== options.expectedVoiceChannelId
+    ) {
+        return Response.ChannelMismatchError;
+    }
     const compatible = await guild.checkPlayerCompatibility({
-        member: member as GuildMember,
+        member,
         runChecks: true,
         webResponse: true,
     });
     if (compatible !== Response.Success) return compatible;
 
-    let tracks: QuaverSong[];
-    const result = await searchTracks(client, guild, query);
-    switch (result.loadType) {
-        case 'playlist':
-            tracks = result.data.tracks.map((t: QuaverSong): QuaverSong => {
-                t.requesterId = user.id;
-                t.id = crypto.randomUUID();
-                return t;
-            });
-            break;
-        case 'track':
-        case 'search': {
-            const track: QuaverSong =
-                result.loadType === 'search' ? result.data[0] : result.data;
-            if (!track) return Response.NoResultsError;
-            track.requesterId = user.id;
-            track.id = crypto.randomUUID();
-            tracks = [track];
-            break;
-        }
-        case 'empty':
-            return Response.NoResultsError;
-        case 'error':
-        default:
-            return Response.GenericError;
+    const resolvedTracks = await resolveAddTracks(client, guild, user.id, query);
+    if (resolvedTracks.status !== Response.Success || !resolvedTracks.tracks) {
+        return resolvedTracks.status;
     }
+    const precheck = await verifyAddBeforeMutation(
+        client,
+        guild,
+        member,
+        options,
+    );
+    if (precheck !== Response.Success) return precheck;
 
+    const targetVoiceChannelId =
+        options?.expectedVoiceChannelId ?? member.voice.channelId;
+    const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
+        member.voice.channel) as QuaverChannels;
     const player = await guild.getPlayer({
-        textChannel: member.voice.channel as QuaverChannels,
-        voiceChannelId: member.voice.channelId,
+        textChannel: targetChannel,
+        voiceChannelId: targetVoiceChannelId,
     });
     if (!player) return Response.GenericError;
 
     const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
-    await player.addTracksToQueue(tracks, user.id, false, showArtist);
+    await player.addTracksToQueue(
+        resolvedTracks.tracks,
+        user.id,
+        false,
+        showArtist,
+    );
     guild.sendWebUpdate('queueUpdate', player.decorateQueue());
     return Response.Success;
 }
@@ -318,20 +411,23 @@ async function handleGuildFeatureUpdate(
             return Response.FeatureNotWhitelistedError;
         }
     }
-    await guild.settings.set(config.key, enabled);
     if (config.key === 'smartqueue') {
-        const player = await client.music?.players.fetch(guild.id);
-        if (player) {
-            await player.setAlternate(enabled);
-        } else {
-            guild.sendWebUpdate(config.event, { enabled });
-        }
-        client.multiInstanceService?.broadcastSmartQueueUpdate(
-            guild.id,
-            enabled,
-        );
-        return Response.Success;
+        return withGuildSmartQueueLock(guild.id, async (): Promise<Response> => {
+            await guild.settings.set(config.key, enabled);
+            const player = await client.music?.players.fetch(guild.id);
+            if (player) {
+                await player.setAlternate(enabled);
+            } else {
+                guild.sendWebUpdate(config.event, { enabled });
+            }
+            client.multiInstanceService?.broadcastSmartQueueUpdate(
+                guild.id,
+                enabled,
+            );
+            return Response.Success;
+        });
     }
+    await guild.settings.set(config.key, enabled);
     guild.sendWebUpdate(config.event, { enabled });
     return Response.Success;
 }
@@ -404,6 +500,7 @@ export async function executeWebUpdateForClient(
     user: WebActorUser,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     item: { type: string; value?: any },
+    addOptions?: WebAddExecutionOptions,
 ): Promise<{ status: Response }> {
     const rawGuild = client.guilds.cache.get(guildId);
     if (!rawGuild) return { status: Response.GenericError };
@@ -418,7 +515,13 @@ export async function executeWebUpdateForClient(
     const actor: WebActor = { id: user.id, tag: user.username };
     if (item.type === UpdateItemType.Add) {
         return {
-            status: await handleAddUpdate(client, guild, user, item.value),
+            status: await handleAddUpdate(
+                client,
+                guild,
+                user,
+                item.value,
+                addOptions,
+            ),
         };
     }
     if (GUILD_FEATURE_MAP[item.type]) {
@@ -458,9 +561,10 @@ async function routeMultiInstanceAdd(
     if (!member?.voice.channelId) {
         return { status: Response.UserNotInChannelError };
     }
+    const allocatedVoiceChannelId = member.voice.channelId;
     const resolved = await mi.resolveWebAddInstance(
         rawGuild,
-        member.voice.channelId,
+        allocatedVoiceChannelId,
         preferredInstanceId,
     );
     if (!resolved) {
@@ -468,7 +572,9 @@ async function routeMultiInstanceAdd(
     }
     const mainId = mi.getMainInstanceId();
     if (resolved.instanceId === mainId) {
-        const res = await executeWebUpdateForClient(client, guildId, user, item);
+        const res = await executeWebUpdateForClient(client, guildId, user, item, {
+            expectedVoiceChannelId: allocatedVoiceChannelId,
+        });
         return { status: res.status, instanceId: mainId };
     }
     try {
@@ -476,6 +582,8 @@ async function routeMultiInstanceAdd(
             guildId,
             user,
             item,
+            expectedVoiceChannelId: allocatedVoiceChannelId,
+            allocationId: resolved.allocationId || undefined,
         });
         return { status: res.status, instanceId: resolved.instanceId };
     } finally {

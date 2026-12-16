@@ -235,6 +235,18 @@ export interface WebUpdateRequest {
         username: string;
     };
     item: WebUpdateItemPayload;
+    expectedVoiceChannelId?: Snowflake;
+    allocationId?: Snowflake;
+    timeoutMs?: number;
+}
+
+export interface WebAllocationCheckRequest {
+    guildId: Snowflake;
+    allocationId: Snowflake;
+}
+
+export interface WebAllocationCheckResponse {
+    held: boolean;
 }
 
 export interface WebUpdateResponse {

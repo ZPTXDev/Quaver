@@ -21,6 +21,8 @@ import type {
     PermissionCheckResponse,
     SerializedInteraction,
     SmartQueueSyncPayload,
+    WebAllocationCheckRequest,
+    WebAllocationCheckResponse,
     WebGuildSummaryRequest,
     WebGuildSummaryResponse,
     WebPlaybackEventPayload,
@@ -50,6 +52,7 @@ export class MultiInstanceWorker {
     private connected = false;
     private registered = false;
     private readyWaiters: Array<(ready: boolean) => void> = [];
+    private onReadyCallbacks: Array<() => void> = [];
 
     constructor(
         client: QuaverClient,
@@ -79,6 +82,14 @@ export class MultiInstanceWorker {
         return this.config.id;
     }
 
+    public onReadyOnce(callback: () => void): void {
+        if (this.isReady) {
+            queueMicrotask(callback);
+            return;
+        }
+        this.onReadyCallbacks.push(callback);
+    }
+
     public waitUntilReady(timeoutMs?: number): Promise<boolean> {
         if (this.isReady) return Promise.resolve(true);
         const waitMs = timeoutMs ?? this.config.requestTimeoutMs;
@@ -102,6 +113,20 @@ export class MultiInstanceWorker {
         this.readyWaiters = [];
         for (const fn of waiters) {
             fn(ready);
+        }
+        if (ready) {
+            const callbacks = this.onReadyCallbacks;
+            this.onReadyCallbacks = [];
+            for (const cb of callbacks) {
+                try {
+                    cb();
+                } catch (error) {
+                    logger.error({
+                        message: `Ready callback failed: ${error instanceof Error ? error.message : String(error)}`,
+                        label: 'MultiInstance',
+                    });
+                }
+            }
         }
     }
 
@@ -331,6 +356,32 @@ export class MultiInstanceWorker {
         return { summaries };
     }
 
+    public async confirmWebAllocation(
+        guildId: Snowflake,
+        allocationId: Snowflake,
+        timeoutMs = 2000,
+    ): Promise<boolean> {
+        const socket = this.socket;
+        if (!socket || !this.connected || !this.registered) {
+            return false;
+        }
+        return new Promise<boolean>((resolve): void => {
+            const timer = setTimeout((): void => resolve(false), timeoutMs);
+            const payload: WebAllocationCheckRequest = {
+                guildId,
+                allocationId,
+            };
+            socket.emit(
+                'web:checkAllocation',
+                payload,
+                (res?: WebAllocationCheckResponse): void => {
+                    clearTimeout(timer);
+                    resolve(Boolean(res?.held));
+                },
+            );
+        });
+    }
+
     private async handleWebUpdate(
         req: WebUpdateRequest,
     ): Promise<WebUpdateResponse> {
@@ -338,11 +389,20 @@ export class MultiInstanceWorker {
             const { executeWebUpdateForClient } = await import(
                 '#src/events/web/update'
             );
+            const deadlineAt =
+                typeof req.timeoutMs === 'number' && req.timeoutMs > 0
+                    ? Date.now() + req.timeoutMs
+                    : undefined;
             return await executeWebUpdateForClient(
                 this.client,
                 req.guildId,
                 req.user,
                 req.item,
+                {
+                    expectedVoiceChannelId: req.expectedVoiceChannelId,
+                    allocationId: req.allocationId,
+                    deadlineAt,
+                },
             );
         } catch (error) {
             logger.error({
@@ -479,6 +539,7 @@ export class MultiInstanceWorker {
         this.socket = null;
         this.connected = false;
         this.registered = false;
+        this.onReadyCallbacks = [];
         this.notifyReadyWaiters(false);
     }
 }

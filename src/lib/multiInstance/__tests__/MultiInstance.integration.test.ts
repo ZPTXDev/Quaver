@@ -856,4 +856,98 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
             secViewer.disconnect();
         }
     });
+
+    it('reuses existing channel allocation on concurrent requests, verifies confirmWebAllocation, and fires onReadyOnce on registration', async () => {
+        const fullVoicePerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
+        ];
+        const vcFree = makeVoiceChannel('vc-free', {
+            'bot-main': [],
+            'bot-2': fullVoicePerms,
+            'bot-3': fullVoicePerms,
+        });
+        const mainGuild: any = {
+            id: 'g-race',
+            channels: { cache: new Map([['vc-free', vcFree]]) },
+            members: {
+                cache: new Map<string, any>([
+                    ['bot-main', { id: 'bot-main', voice: { channelId: 'vc-busy' } }],
+                ]),
+                me: { id: 'bot-main', voice: { channelId: 'vc-busy' } },
+            },
+        };
+        const mainClient = createMockClient({
+            botId: 'bot-main',
+            botTag: 'QuaverMain#0001',
+            guilds: new Map([['g-race', mainGuild]]),
+            players: new Map([['g-race', { voice: { channelId: 'vc-busy' } }]]),
+        });
+        const service = new MultiInstanceService(ioServer, mainClient, {
+            id: 'main',
+            secret: SECRET,
+            namespace: '/multi-instance',
+        });
+        services.push(service);
+
+        const makeSec = (id: string, botId: string): MultiInstanceWorker => {
+            const g: any = {
+                id: 'g-race',
+                channels: { cache: new Map([['vc-free', vcFree]]) },
+                members: { cache: new Map(), me: { id: botId, voice: { channelId: null } } },
+            };
+            const c = createMockClient({
+                botId,
+                botTag: `${id}#0001`,
+                guilds: new Map([['g-race', g]]),
+            });
+            const w = new MultiInstanceWorker(c, {
+                id,
+                secret: SECRET,
+                mainUrl: baseUrl,
+                namespace: '/multi-instance',
+            });
+            workers.push(w);
+            return w;
+        };
+
+        const worker2 = makeSec('instance-2', 'bot-2');
+        const worker3 = makeSec('instance-3', 'bot-3');
+
+        let readyCallbackFired = false;
+        worker2.onReadyOnce((): void => {
+            readyCallbackFired = true;
+        });
+
+        worker2.connect();
+        worker3.connect();
+        await waitFor(() => worker2.isReady && worker3.isReady);
+        expect(readyCallbackFired).toBe(true);
+
+        const [first, second] = await Promise.all([
+            service.resolveWebAddInstance(mainGuild, 'vc-free'),
+            service.resolveWebAddInstance(mainGuild, 'vc-free'),
+        ]);
+        expect(first).not.toBeNull();
+        expect(second).not.toBeNull();
+        expect(first!.instanceId).toBe(second!.instanceId);
+
+        const ownerWorker =
+            first!.instanceId === 'instance-2' ? worker2 : worker3;
+        const ownedAllocationId = first!.allocationId || second!.allocationId;
+        expect(ownedAllocationId).not.toBe('');
+        expect(
+            await ownerWorker.confirmWebAllocation('g-race', ownedAllocationId),
+        ).toBe(true);
+
+        service.releaseWebAllocation(
+            first!.instanceId,
+            'g-race',
+            ownedAllocationId,
+        );
+        expect(
+            await ownerWorker.confirmWebAllocation('g-race', ownedAllocationId),
+        ).toBe(false);
+    });
 });

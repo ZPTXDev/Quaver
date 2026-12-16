@@ -168,6 +168,45 @@ async function restorePlayer(
     }
 }
 
+let secondaryRecoveryScheduled = false;
+
+function getSnapshotEntries(
+    states: PlayerStatesRecord,
+): Array<[string, QuaverPlayerJSON]> {
+    return Object.entries(states).filter(
+        (entry): entry is [string, QuaverPlayerJSON] =>
+            Boolean(entry[1] && typeof entry[1] === 'object'),
+    );
+}
+
+function scheduleSecondaryRecoveryOnReady(
+    client: QuaverClient,
+    resumed: boolean,
+): void {
+    if (secondaryRecoveryScheduled || !client.multiInstanceWorker) return;
+    secondaryRecoveryScheduled = true;
+    client.multiInstanceWorker.onReadyOnce((): void => {
+        secondaryRecoveryScheduled = false;
+        void retrySecondaryRecovery(client, resumed);
+    });
+}
+
+async function retrySecondaryRecovery(
+    client: QuaverClient,
+    resumed: boolean,
+): Promise<void> {
+    if (!settings.sessionRecovery?.enabled || !client.music?.ws?.session) {
+        return;
+    }
+    const stateManager = new PlayerStateManager();
+    const states = await stateManager.read();
+    if (!stateManager.shouldRestore(states)) {
+        await stateManager.delete();
+        return;
+    }
+    await restoreSecondarySessions(client, stateManager, states, true, resumed);
+}
+
 async function restoreSecondarySessions(
     client: QuaverClient,
     stateManager: PlayerStateManager,
@@ -175,10 +214,7 @@ async function restoreSecondarySessions(
     shouldAttemptRestore: boolean,
     resumed: boolean,
 ): Promise<void> {
-    const entries = Object.entries(states).filter(
-        ([, snapshot]): snapshot is QuaverPlayerJSON =>
-            Boolean(snapshot && typeof snapshot === 'object'),
-    );
+    const entries = getSnapshotEntries(states);
     if (!shouldAttemptRestore || entries.length === 0) {
         await stateManager.delete();
         return;
@@ -189,8 +225,9 @@ async function restoreSecondarySessions(
     );
     if (!ready) {
         logger.warn(
-            'Coordinator not ready; retaining secondary session recovery snapshot without consuming a restore attempt.',
+            'Coordinator not ready; retaining secondary session recovery snapshot and scheduling retry upon registration.',
         );
+        scheduleSecondaryRecoveryOnReady(client, resumed);
         return;
     }
 
@@ -199,10 +236,16 @@ async function restoreSecondarySessions(
 
     for (const [guildId, snapshot] of entries) {
         const discordGuild = client.guilds.cache.get(guildId);
-        if (!discordGuild) continue;
+        if (!discordGuild || client.music?.players.cache.has(guildId)) {
+            delete states[guildId];
+            continue;
+        }
         try {
             const guild = await QuaverGuild.wrap(discordGuild);
-            await restorePlayer(guild, snapshot, resumed);
+            const restored = await restorePlayer(guild, snapshot, resumed);
+            if (restored) {
+                delete states[guildId];
+            }
         } catch (error) {
             logger.error(
                 `[G ${guildId}] Failed to wrap or restore secondary player`,
@@ -210,7 +253,20 @@ async function restoreSecondarySessions(
             );
         }
     }
-    await stateManager.delete();
+
+    const remaining = getSnapshotEntries(states);
+    if (remaining.length === 0) {
+        await stateManager.delete();
+        return;
+    }
+
+    await stateManager.save(states);
+    if (
+        !client.multiInstanceWorker?.isReady &&
+        stateManager.shouldRestore(states)
+    ) {
+        scheduleSecondaryRecoveryOnReady(client, resumed);
+    }
 }
 
 async function restoreMainSessions(
