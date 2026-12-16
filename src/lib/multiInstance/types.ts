@@ -127,6 +127,7 @@ export interface InstanceRegistration {
 export interface InstanceRegistrationAck {
     ok: boolean;
     error?: string;
+    smartQueueVersions?: Record<Snowflake, number>;
 }
 
 export interface InstanceVoiceUpdate {
@@ -167,6 +168,27 @@ export interface DataProxyResponse {
 export interface SmartQueueSyncPayload {
     guildId: Snowflake;
     enabled: boolean;
+    version?: number;
+}
+
+export interface StaySyncPayload {
+    guildId: Snowflake;
+    enabled: boolean;
+    channelId: Snowflake | null;
+}
+
+export interface InteractionCancelPayload {
+    interactionId: Snowflake;
+}
+
+export interface InteractionAllocationCheckRequest {
+    guildId: Snowflake;
+    interactionId: Snowflake;
+    voiceChannelId: Snowflake;
+}
+
+export interface InteractionAllocationCheckResponse {
+    allowed: boolean;
 }
 
 export interface InteractionCompletePayload {
@@ -182,7 +204,7 @@ export interface DispatchAck {
 }
 
 export type RoutingDecision =
-    | { kind: 'local' }
+    | { kind: 'local'; allocationId?: Snowflake }
     | { kind: 'remote'; instanceId: string }
     | { kind: 'error'; localeKey: LocaleKey };
 
@@ -240,11 +262,13 @@ export interface WebUpdateRequest {
     expectedVoiceChannelId?: Snowflake;
     allocationId?: Snowflake;
     timeoutMs?: number;
+    deadlineAt?: number;
 }
 
 export interface WebAllocationCheckRequest {
     guildId: Snowflake;
     allocationId: Snowflake;
+    commit?: boolean;
 }
 
 export interface WebAllocationCheckResponse {

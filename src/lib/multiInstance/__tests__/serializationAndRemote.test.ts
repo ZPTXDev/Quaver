@@ -31,11 +31,28 @@ import {
 } from '../serialization';
 import type { InteractionActionRequest, SerializedInteraction } from '../types';
 
+import { isSecureOrLoopbackMultiInstanceUrl } from '../url';
+
 describe('multiInstance permissions, serialization, RemoteInteraction & RemoteDataHandler', () => {
-    it('encodes distinct instance IDs without filename collisions', () => {
+    it('encodes distinct instance IDs without filename collisions and keeps hashed IDs disjoint from literal IDs', () => {
         expect(encodeInstanceId('instance-2')).toBe('instance-2');
         expect(encodeInstanceId('a.b')).not.toBe(encodeInstanceId('a_b'));
         expect(encodeInstanceId('a_b')).not.toBe(encodeInstanceId('a_5f_b'));
+
+        const longId = 'a'.repeat(65);
+        const hashed = encodeInstanceId(longId);
+        expect(hashed.length).toBeLessThanOrEqual(64);
+        expect(hashed.startsWith('h.')).toBe(true);
+        const digest = hashed.split('.').pop()!;
+        const collidingLiteral = `${'a'.repeat(47)}-${digest}`;
+        expect(encodeInstanceId(collidingLiteral)).not.toBe(hashed);
+
+        expect(isSecureOrLoopbackMultiInstanceUrl('https://bot.example.com:3000')).toBe(true);
+        expect(isSecureOrLoopbackMultiInstanceUrl('http://localhost:3000')).toBe(true);
+        expect(isSecureOrLoopbackMultiInstanceUrl('http://127.0.0.1:3000')).toBe(true);
+        expect(isSecureOrLoopbackMultiInstanceUrl('http://[::1]:3000')).toBe(true);
+        expect(isSecureOrLoopbackMultiInstanceUrl('http://bot.example.com:3000')).toBe(false);
+        expect(isSecureOrLoopbackMultiInstanceUrl('http://localhost.evil.com:3000')).toBe(false);
     });
 
     it('evaluates voice and stage channel connection permissions accurately', () => {

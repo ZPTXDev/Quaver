@@ -1,3 +1,4 @@
+import { isSecureOrLoopbackMultiInstanceUrl } from '#src/lib/multiInstance/url';
 import type { ColorResolvable, Snowflake } from 'discord.js';
 import { resolveColor } from 'discord.js';
 import { z } from 'zod';
@@ -327,6 +328,9 @@ export const SettingsSchema = z.object({
                 )
                 .optional(),
             secret: z.string().optional(),
+            // Remote secondary workers must connect to the main coordinator over https://
+            // so the shared secret is never transmitted in plaintext. Plaintext http://
+            // is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]).
             mainUrl: z.url().optional(),
             namespace: z
                 .string()
@@ -371,6 +375,13 @@ export const SettingsSchema = z.object({
                 path: ['multiInstance', 'mainUrl'],
                 message:
                     'mainUrl is required when running as a multi-instance secondary worker.',
+            });
+        } else if (!isSecureOrLoopbackMultiInstanceUrl(mi.mainUrl)) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'mainUrl'],
+                message:
+                    'Remote secondary workers must use an https:// mainUrl (http:// is only allowed for localhost/127.0.0.1/[::1]).',
             });
         }
         if (!mi.id) {

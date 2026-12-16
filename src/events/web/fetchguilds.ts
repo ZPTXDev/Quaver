@@ -48,18 +48,13 @@ async function populateGuildStates(
             const active = instances.find(
                 (inst): boolean => !inst.idle && !inst.unavailable,
             );
-            const hasUnavailable = instances.some((inst): boolean =>
-                Boolean(inst.unavailable),
-            );
             if (active) {
                 guild.idle = false;
                 guild.track = active.track;
-            } else if (hasUnavailable) {
-                guild.idle =
-                    guild.idle ??
-                    !instances.some((inst): boolean => inst.channelId !== null);
             } else {
-                guild.idle = true;
+                guild.idle = !instances.some(
+                    (inst): boolean => inst.channelId !== null,
+                );
                 guild.track = '';
             }
             guild.instances = instances;

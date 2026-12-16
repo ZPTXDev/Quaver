@@ -16,7 +16,8 @@ export function encodeInstanceId(id: string): string {
         return encoded;
     }
     const digest = createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 16);
-    return `${encoded.slice(0, MAX_ENCODED_ID_LENGTH - digest.length - 1)}-${digest}`;
+    const prefixLength = MAX_ENCODED_ID_LENGTH - digest.length - 3;
+    return `h.${encoded.slice(0, prefixLength)}.${digest}`;
 }
 
 export function getSecondaryInstanceFileSuffix(): string | null {

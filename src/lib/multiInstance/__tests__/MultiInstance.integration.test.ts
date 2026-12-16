@@ -298,9 +298,13 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
             kind: 'local',
         });
 
-        expect(await service.routeInteraction(makeCmd('play', 'vc-1'))).toEqual({
-            kind: 'local',
-        });
+        const mainPlayRoute = await service.routeInteraction(
+            makeCmd('play', 'vc-1'),
+        );
+        expect(mainPlayRoute).toMatchObject({ kind: 'local' });
+        expect(
+            mainPlayRoute.kind === 'local' ? mainPlayRoute.allocationId : '',
+        ).toBeTruthy();
 
         mainPlayers.set('g-1', { voice: { channelId: 'vc-1' } });
         mainGuildMembers.get('bot-main').voice.channelId = 'vc-1';
@@ -616,7 +620,7 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
 
         service.broadcastSmartQueueUpdate('g-1', true);
         await waitFor(() => setAlternate.mock.calls.length === 1);
-        expect(setAlternate).toHaveBeenCalledWith(true);
+        expect(setAlternate).toHaveBeenCalledWith(true, undefined, true);
 
         expect(await worker2.waitUntilReady(1000)).toBe(true);
     });
@@ -962,22 +966,235 @@ describe('MultiInstanceService & MultiInstanceWorker end-to-end Socket.IO integr
         expect(first).not.toBeNull();
         expect(second).not.toBeNull();
         expect(first!.instanceId).toBe(second!.instanceId);
+        expect(first!.allocationId).not.toBe('');
+        expect(second!.allocationId).not.toBe('');
+        expect(first!.allocationId).not.toBe(second!.allocationId);
 
         const ownerWorker =
             first!.instanceId === 'instance-2' ? worker2 : worker3;
-        const ownedAllocationId = first!.allocationId || second!.allocationId;
-        expect(ownedAllocationId).not.toBe('');
         expect(
-            await ownerWorker.confirmWebAllocation('g-race', ownedAllocationId),
+            await ownerWorker.confirmWebAllocation('g-race', first!.allocationId),
+        ).toBe(true);
+        expect(
+            await ownerWorker.confirmWebAllocation(
+                'g-race',
+                second!.allocationId,
+                { commit: true },
+            ),
         ).toBe(true);
 
+        // Releasing first keeps second's co-owned lease active
         service.releaseWebAllocation(
             first!.instanceId,
             'g-race',
-            ownedAllocationId,
+            first!.allocationId,
         );
         expect(
-            await ownerWorker.confirmWebAllocation('g-race', ownedAllocationId),
+            await ownerWorker.confirmWebAllocation('g-race', first!.allocationId),
         ).toBe(false);
+        expect(
+            await ownerWorker.confirmWebAllocation(
+                'g-race',
+                second!.allocationId,
+            ),
+        ).toBe(true);
+
+        service.releaseWebAllocation(
+            second!.instanceId,
+            'g-race',
+            second!.allocationId,
+        );
+        expect(
+            await ownerWorker.confirmWebAllocation(
+                'g-race',
+                second!.allocationId,
+            ),
+        ).toBe(false);
+    });
+
+    it('enforces worker auth/data scoping, rejects duplicate/hijack registration, reserves main on concurrent adds, and handles smartQueue sync safely', async () => {
+        const fullPerms = [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.Connect,
+            PermissionsBitField.Flags.Speak,
+            PermissionsBitField.Flags.SendMessages,
+        ];
+        const vc1 = makeVoiceChannel('vc-1', {
+            'bot-main': fullPerms,
+            'bot-2': fullPerms,
+        });
+        const vc2 = makeVoiceChannel('vc-2', {
+            'bot-main': fullPerms,
+            'bot-2': fullPerms,
+        });
+        const mainGuild: any = {
+            id: 'g-sec',
+            channels: {
+                cache: new Map([
+                    ['vc-1', vc1],
+                    ['vc-2', vc2],
+                ]),
+            },
+            members: {
+                cache: new Map<string, any>([
+                    ['bot-main', { id: 'bot-main', voice: { channelId: null } }],
+                    ['bot-2', { id: 'bot-2', voice: { channelId: null } }],
+                ]),
+                me: { id: 'bot-main', voice: { channelId: null } },
+            },
+        };
+        const mainClient = createMockClient({
+            botId: 'bot-main',
+            botTag: 'QuaverMain#0001',
+            guilds: new Map([['g-sec', mainGuild]]),
+        });
+        const service = new MultiInstanceService(ioServer, mainClient, {
+            id: 'main',
+            secret: SECRET,
+            namespace: '/multi-instance',
+        });
+        services.push(service);
+
+        // Non-loopback HTTP mainUrl must be rejected before connecting
+        const insecureWorker = new MultiInstanceWorker(
+            createMockClient({
+                botId: 'bot-x',
+                botTag: 'Insecure#0001',
+                guilds: new Map(),
+            }),
+            {
+                id: 'insecure-1',
+                secret: SECRET,
+                mainUrl: 'http://remote.example.com:3000',
+                namespace: '/multi-instance',
+            },
+        );
+        expect(() => insecureWorker.connect()).toThrow(/https:\/\//);
+
+        // Unregistered authenticated socket must be denied data proxy & interaction actions
+        const unregSocket = createClientSocket(`${baseUrl}/multi-instance`, {
+            auth: { secret: SECRET },
+            reconnection: false,
+        });
+        try {
+            await new Promise<void>((resolve) =>
+                unregSocket.on('connect', () => resolve()),
+            );
+            const unregDataRes = await new Promise<any>((resolve) =>
+                unregSocket.emit(
+                    'data:request',
+                    { op: 'get', key: 'g-sec', item: 'settings.locale' },
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(unregDataRes.ok).toBe(false);
+
+            const unregActionRes = await new Promise<any>((resolve) =>
+                unregSocket.emit(
+                    'interaction:action',
+                    { interactionId: 'any-id', action: 'deferReply' },
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(unregActionRes.ok).toBe(false);
+        } finally {
+            unregSocket.disconnect();
+        }
+
+        // Register legitimate worker2 in g-sec
+        const appliedOrders: boolean[] = [];
+        const setAlternate = vi.fn(async (enabled: boolean) => {
+            if (enabled === true && appliedOrders.length === 0) {
+                throw new Error('Transient proxy disconnect');
+            }
+            appliedOrders.push(enabled);
+        });
+        const sec2Client = createMockClient({
+            botId: 'bot-2',
+            botTag: 'Quaver2#0002',
+            guilds: new Map([
+                [
+                    'g-sec',
+                    {
+                        id: 'g-sec',
+                        channels: { cache: mainGuild.channels.cache },
+                        members: {
+                            cache: new Map(),
+                            me: { id: 'bot-2', voice: { channelId: null } },
+                        },
+                    },
+                ],
+            ]),
+            players: new Map([['g-sec', { voice: { channelId: null }, setAlternate }]]),
+        });
+        const worker2 = new MultiInstanceWorker(sec2Client, {
+            id: 'instance-2',
+            secret: SECRET,
+            mainUrl: baseUrl,
+            namespace: '/multi-instance',
+        });
+        workers.push(worker2);
+        worker2.connect();
+        await waitFor(() => worker2.isReady);
+
+        // Duplicate live registration for 'instance-2' must be rejected without kicking worker2
+        const dupSocket = createClientSocket(`${baseUrl}/multi-instance`, {
+            auth: { secret: SECRET },
+            reconnection: false,
+        });
+        try {
+            await new Promise<void>((resolve) =>
+                dupSocket.on('connect', () => resolve()),
+            );
+            const dupAck = await new Promise<any>((resolve) =>
+                dupSocket.emit(
+                    'instance:register',
+                    {
+                        instanceId: 'instance-2',
+                        botUserId: 'bot-hijack',
+                        botTag: 'Hijack#9999',
+                        guildIds: ['g-sec'],
+                        voiceChannels: {},
+                    },
+                    (res: any) => resolve(res),
+                ),
+            );
+            expect(dupAck.ok).toBe(false);
+            expect(worker2.isReady).toBe(true);
+        } finally {
+            dupSocket.disconnect();
+        }
+
+        // Data proxy denies guilds worker2 does not belong to and denies features.* writes
+        const remoteData = asDataHandler(
+            new RemoteDataHandler((req) => worker2.sendDataProxyRequest(req)),
+        );
+        await expect(
+            remoteData.get('g-other-guild', 'settings.locale'),
+        ).rejects.toThrow(/access/i);
+        await expect(
+            remoteData.set('g-sec', 'features.stay.whitelisted', true),
+        ).rejects.toThrow(/Disallowed/i);
+        await expect(
+            remoteData.set('g-sec', 'settings.__proto__.polluted', true),
+        ).rejects.toThrow(/Disallowed/i);
+
+        // Concurrent web adds for two different channels reserve main for vc-1 and route vc-2 to instance-2
+        const addVc1 = await service.resolveWebAddInstance(mainGuild, 'vc-1');
+        expect(addVc1?.instanceId).toBe('main');
+        expect(addVc1?.allocationId).not.toBe('');
+
+        const addVc2 = await service.resolveWebAddInstance(mainGuild, 'vc-2');
+        expect(addVc2?.instanceId).toBe('instance-2');
+        expect(addVc2?.allocationId).not.toBe('');
+
+        service.releaseWebAllocation('main', 'g-sec', addVc1!.allocationId);
+        service.releaseWebAllocation('instance-2', 'g-sec', addVc2!.allocationId);
+
+        // SmartQueue sync catches rejections safely without unhandledRejection and processes subsequent updates in order
+        service.broadcastSmartQueueUpdate('g-sec', true);
+        service.broadcastSmartQueueUpdate('g-sec', false);
+        await waitFor(() => setAlternate.mock.calls.length === 2);
+        expect(appliedOrders).toEqual([false]);
     });
 });

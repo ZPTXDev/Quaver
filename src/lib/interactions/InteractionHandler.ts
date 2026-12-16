@@ -158,17 +158,21 @@ export class InteractionHandler {
     private async tryRouteMultiInstance(
         interaction: QuaverInteraction<AllInteractions>,
         guild: QuaverGuild | null,
-    ): Promise<boolean> {
+    ): Promise<{ handled: boolean; localAllocationId?: string }> {
         const isRemote = Boolean(
             (interaction as unknown as { __isRemote?: boolean }).__isRemote,
         );
-        if (isRemote || !this.client.multiInstanceService) return false;
+        if (isRemote || !this.client.multiInstanceService) {
+            return { handled: false };
+        }
 
         const decision =
             await this.client.multiInstanceService.routeInteraction(
                 interaction,
             );
-        if (decision.kind === 'local') return false;
+        if (decision.kind === 'local') {
+            return { handled: false, localAllocationId: decision.allocationId };
+        }
 
         if (decision.kind === 'remote') {
             this.log(
@@ -187,7 +191,7 @@ export class InteractionHandler {
                     'DISCORD.GENERIC_ERROR',
                 );
             }
-            return true;
+            return { handled: true };
         }
 
         this.log(
@@ -201,7 +205,7 @@ export class InteractionHandler {
                 decision.localeKey,
             );
         }
-        return true;
+        return { handled: true };
     }
 
     private async replyWithErrorLocale(
@@ -228,9 +232,27 @@ export class InteractionHandler {
         const guild = interaction.guild?.id
             ? await QuaverGuild.wrap(interaction.guild)
             : null;
-        if (await this.tryRouteMultiInstance(interaction, guild)) {
+        const routing = await this.tryRouteMultiInstance(interaction, guild);
+        if (routing.handled) {
             return;
         }
+        try {
+            await this.executeLocalInteraction(interaction, guild, type);
+        } finally {
+            if (routing.localAllocationId && interaction.guildId) {
+                this.client.multiInstanceService?.releaseLocalAllocation(
+                    interaction.guildId,
+                    routing.localAllocationId,
+                );
+            }
+        }
+    }
+
+    private async executeLocalInteraction(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+        type: InteractionType,
+    ): Promise<void> {
         this.log(interaction, 'Processing interaction');
         const handlerMap = this.handlers[type];
         if (!handlerMap) {

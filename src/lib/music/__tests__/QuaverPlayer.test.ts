@@ -516,6 +516,19 @@ describe('QuaverPlayer', () => {
         const nonAdJson = player.toJSON();
         expect(nonAdJson.queue.current).not.toBeNull();
 
+        player.queue.tracks = [makeTrack('keep-1'), makeTrack('target-2')];
+        expect(
+            await player.removeQueuedTrack(1, 'user-1', false, 'gone-track'),
+        ).toBe(PlayerResponse.InputOutOfRange);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual([
+            'keep-1',
+            'target-2',
+        ]);
+        expect(
+            await player.removeQueuedTrack(1, 'user-1', false, 'target-2'),
+        ).toBe(PlayerResponse.Success);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual(['keep-1']);
+
         player.playing = false;
         player.paused = false;
         player.queue.current = null;

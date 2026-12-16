@@ -358,5 +358,35 @@ describe('SettingsSchema', () => {
             mainUrl: 'http://localhost:3000',
         };
         expect(SettingsSchema.safeParse(unsafeId).success).toBe(false);
+
+        const remoteHttpUrl = createValidSettingsInput();
+        remoteHttpUrl.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://coordinator.example.com:3000',
+        };
+        expect(SettingsSchema.safeParse(remoteHttpUrl).success).toBe(false);
+
+        const remoteHttpsUrl = createValidSettingsInput();
+        remoteHttpsUrl.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com:3000',
+        };
+        expect(SettingsSchema.safeParse(remoteHttpsUrl).success).toBe(true);
+
+        const loopbackIpv4 = createValidSettingsInput();
+        loopbackIpv4.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://127.0.0.1:3000',
+        };
+        expect(SettingsSchema.safeParse(loopbackIpv4).success).toBe(true);
     });
 });

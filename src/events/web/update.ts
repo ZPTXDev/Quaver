@@ -4,6 +4,7 @@ import {
     QuaverGuild,
     WhitelistStatus,
 } from '#src/lib/guild';
+import { withGuildSmartQueueLock } from '#src/lib/multiInstance';
 import { PlayerResponse, type QuaverNode, type QuaverPlayer } from '#src/lib/music';
 import {
     Check,
@@ -110,30 +111,6 @@ export interface WebAddExecutionOptions {
     deadlineAt?: number;
 }
 
-const smartQueueLocks = new Map<Snowflake, Promise<void>>();
-
-async function withGuildSmartQueueLock<T>(
-    guildId: Snowflake,
-    fn: () => Promise<T>,
-): Promise<T> {
-    const previous = smartQueueLocks.get(guildId) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve): void => {
-        release = resolve;
-    });
-    const tail = previous.then((): Promise<void> => current);
-    smartQueueLocks.set(guildId, tail);
-    await previous;
-    try {
-        return await fn();
-    } finally {
-        release();
-        if (smartQueueLocks.get(guildId) === tail) {
-            smartQueueLocks.delete(guildId);
-        }
-    }
-}
-
 function isPastDeadline(deadlineAt?: number): boolean {
     return deadlineAt !== undefined && Date.now() >= deadlineAt;
 }
@@ -183,9 +160,11 @@ async function verifyAddBeforeMutation(
         const held = await client.multiInstanceWorker.confirmWebAllocation(
             guild.id,
             options.allocationId,
+            { commit: true },
         );
         if (!held) return Response.GenericError;
     }
+    if (isPastDeadline(options?.deadlineAt)) return Response.GenericError;
     if (
         options?.expectedVoiceChannelId &&
         member.voice.channelId !== options.expectedVoiceChannelId
@@ -258,6 +237,7 @@ async function handleSkipUpdate(
     player: QuaverPlayer<QuaverNode>,
     user: WebActorUser,
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const requesterStatus = await getRequesterStatus(
         player.queue.current,
@@ -267,6 +247,7 @@ async function handleSkipUpdate(
     if (requesterStatus !== RequesterStatus.NotRequester) {
         const showArtist =
             (await guild.settings.get<boolean>('showartist')) ?? true;
+        if (isPastDeadline(deadlineAt)) return Response.GenericError;
         const response = await player.skipCurrentTrack(actor, showArtist);
         return response === PlayerResponse.Success
             ? Response.Success
@@ -280,11 +261,13 @@ async function handleSkipUpdate(
         ),
         users: [],
     };
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
     if (skip.users.includes(user.id)) return Response.GenericError;
     skip.users.push(user.id);
     if (skip.users.length >= skip.required) {
         const showArtist =
             (await guild.settings.get<boolean>('showartist')) ?? true;
+        if (isPastDeadline(deadlineAt)) return Response.GenericError;
         const response = await player.skipCurrentTrack(actor, showArtist);
         return response === PlayerResponse.Success
             ? Response.Success
@@ -299,6 +282,7 @@ async function handlePreviousUpdate(
     player: QuaverPlayer<QuaverNode>,
     user: WebActorUser,
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const requesterStatus = await getRequesterStatus(
         player.queue.current,
@@ -309,6 +293,7 @@ async function handlePreviousUpdate(
         return Response.AuthenticationError;
     }
     const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
     const response = await player.playPreviousTrack(actor, showArtist);
     if (response === PlayerResponse.AdPlaying) return Response.AdPlayingError;
     if (response === PlayerResponse.NoPreviousTracks) {
@@ -325,6 +310,7 @@ async function handleSeekUpdate(
     user: WebActorUser,
     position: number,
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const requesterStatus = await getRequesterStatus(
         player.queue.current,
@@ -334,6 +320,7 @@ async function handleSeekUpdate(
     if (requesterStatus === RequesterStatus.NotRequester) {
         return Response.AuthenticationError;
     }
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
     const response = await player.seekTo(position, actor);
     if (response === PlayerResponse.AdPlaying) return Response.AdPlayingError;
     return response === PlayerResponse.Success
@@ -347,9 +334,11 @@ async function handleRemoveUpdate(
     user: WebActorUser,
     index: number,
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const track = player.queue.tracks[index];
     if (!track) return Response.GenericError;
+    const authorizedTrackId = track.id;
     const requesterStatus = await getRequesterStatus(
         track,
         (await guild.members.fetch(user.id)) as GuildMember,
@@ -359,10 +348,13 @@ async function handleRemoveUpdate(
         return Response.AuthenticationError;
     }
     const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
     const response = await player.removeQueuedTrack(
         index + 1,
         actor,
         showArtist,
+        authorizedTrackId,
+        guild,
     );
     return response === PlayerResponse.Success
         ? Response.Success
@@ -376,6 +368,7 @@ async function handleStayFeatureUpdate(
     user: WebActorUser,
     enabled: boolean,
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const member = await guild.members.fetch(user.id);
     if (!(member instanceof GuildMember)) return Response.GenericError;
@@ -385,6 +378,7 @@ async function handleStayFeatureUpdate(
         member as GuildMember & { client: typeof client },
     );
     if (failedChecks.length > 0) return Response.UserNotInChannelError;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
     const response = await player.setStay(enabled, actor);
     if (response === PlayerResponse.FeatureDisabled) {
         return Response.FeatureDisabledError;
@@ -454,9 +448,11 @@ async function handlePlayerControlUpdate(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     item: { type: string; value?: any },
     actor: WebActor,
+    deadlineAt?: number,
 ): Promise<Response> {
     const player = await client.music.players.fetch(guild.id);
     if (!player) return Response.InactiveSessionError;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
 
     switch (item.type) {
         case UpdateItemType.Loop:
@@ -479,9 +475,9 @@ async function handlePlayerControlUpdate(
                 : Response.GenericError;
         }
         case UpdateItemType.Skip:
-            return handleSkipUpdate(guild, player, user, actor);
+            return handleSkipUpdate(guild, player, user, actor, deadlineAt);
         case UpdateItemType.Previous:
-            return handlePreviousUpdate(guild, player, user, actor);
+            return handlePreviousUpdate(guild, player, user, actor, deadlineAt);
         case UpdateItemType.Bassboost:
             await player.setBassboost(item.value, false, actor);
             return Response.Success;
@@ -489,9 +485,23 @@ async function handlePlayerControlUpdate(
             await player.setNightcore(item.value, false, actor);
             return Response.Success;
         case UpdateItemType.Seek:
-            return handleSeekUpdate(guild, player, user, item.value, actor);
+            return handleSeekUpdate(
+                guild,
+                player,
+                user,
+                item.value,
+                actor,
+                deadlineAt,
+            );
         case UpdateItemType.Remove:
-            return handleRemoveUpdate(guild, player, user, item.value, actor);
+            return handleRemoveUpdate(
+                guild,
+                player,
+                user,
+                item.value,
+                actor,
+                deadlineAt,
+            );
         case UpdateItemType.Shuffle:
             await player.setShuffle(item.value, actor);
             return Response.Success;
@@ -503,6 +513,7 @@ async function handlePlayerControlUpdate(
                 user,
                 item.value,
                 actor,
+                deadlineAt,
             );
         default:
             return Response.GenericError;
@@ -517,6 +528,9 @@ export async function executeWebUpdateForClient(
     item: { type: string; value?: any },
     addOptions?: WebAddExecutionOptions,
 ): Promise<{ status: Response }> {
+    if (isPastDeadline(addOptions?.deadlineAt)) {
+        return { status: Response.GenericError };
+    }
     const rawGuild = client.guilds.cache.get(guildId);
     if (!rawGuild) return { status: Response.GenericError };
     const guild = await QuaverGuild.wrap(rawGuild);
@@ -526,6 +540,9 @@ export async function executeWebUpdateForClient(
             guild.members.me?.voice.channelId
     ) {
         return { status: Response.ChannelMismatchError };
+    }
+    if (isPastDeadline(addOptions?.deadlineAt)) {
+        return { status: Response.GenericError };
     }
     const actor: WebActor = { id: user.id, tag: user.username };
     if (item.type === UpdateItemType.Add) {
@@ -557,6 +574,7 @@ export async function executeWebUpdateForClient(
             user,
             item,
             actor,
+            addOptions?.deadlineAt,
         ),
     };
 }
@@ -586,13 +604,20 @@ async function routeMultiInstanceAdd(
         return { status: Response.NoFreeInstanceError };
     }
     const mainId = mi.getMainInstanceId();
-    if (resolved.instanceId === mainId) {
-        const res = await executeWebUpdateForClient(client, guildId, user, item, {
-            expectedVoiceChannelId: allocatedVoiceChannelId,
-        });
-        return { status: res.status, instanceId: mainId };
-    }
     try {
+        if (resolved.instanceId === mainId) {
+            const res = await executeWebUpdateForClient(
+                client,
+                guildId,
+                user,
+                item,
+                {
+                    expectedVoiceChannelId: allocatedVoiceChannelId,
+                    allocationId: resolved.allocationId || undefined,
+                },
+            );
+            return { status: res.status, instanceId: mainId };
+        }
         const res = await mi.dispatchWebUpdate(resolved.instanceId, {
             guildId,
             user,

@@ -2,6 +2,8 @@ import { ForceType, MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import type { QuaverInteraction } from '#src/lib/interactions';
 import type { LocaleKey } from '#src/lib/locales';
+import { withGuildSmartQueueLock } from '#src/lib/multiInstance';
+import { PlayerResponse } from '#src/lib/music';
 import { acceptableSources, getPremiumURL, settings } from '#src/lib/util';
 import {
     ActionRowBuilder,
@@ -194,19 +196,36 @@ export class PlaybackLogicHandler {
                         return;
                     }
                 }
-                await guild.settings.set('smartqueue', !smartQueue);
-                interaction.client?.multiInstanceService?.broadcastSmartQueueUpdate(
+                await withGuildSmartQueueLock(
                     guild.id,
-                    !smartQueue,
+                    async (): Promise<void> => {
+                        const currentSmartQueue =
+                            (await guild.settings.get<boolean>('smartqueue')) ??
+                            false;
+                        const nextSmartQueue = !currentSmartQueue;
+                        await guild.settings.set('smartqueue', nextSmartQueue);
+                        const player = await guild.getPlayer();
+                        if (player && player.memory.alternate !== nextSmartQueue) {
+                            const altRes = await player.setAlternate(
+                                nextSmartQueue,
+                                interaction.user,
+                            );
+                            if (altRes !== PlayerResponse.Success) {
+                                guild.sendWebUpdate('smartQueueFeatureUpdate', {
+                                    enabled: nextSmartQueue,
+                                });
+                            }
+                        } else {
+                            guild.sendWebUpdate('smartQueueFeatureUpdate', {
+                                enabled: nextSmartQueue,
+                            });
+                        }
+                        interaction.client?.multiInstanceService?.broadcastSmartQueueUpdate(
+                            guild.id,
+                            nextSmartQueue,
+                        );
+                    },
                 );
-                const player = await guild.getPlayer();
-                if (player && player.memory.alternate === smartQueue) {
-                    await player.setAlternate(!smartQueue, interaction.user);
-                } else {
-                    guild.sendWebUpdate('smartQueueFeatureUpdate', {
-                        enabled: !smartQueue,
-                    });
-                }
                 await interaction.replyHandler.reply(
                     await SettingsRenderer.renderSubMenu(
                         await QuaverGuild.wrap(interaction.guild),
