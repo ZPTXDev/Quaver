@@ -1,3 +1,4 @@
+import { isSecureOrLoopbackMultiInstanceUrl } from '#src/lib/multiInstance/url';
 import type { ColorResolvable, Snowflake } from 'discord.js';
 import { resolveColor } from 'discord.js';
 import { z } from 'zod';
@@ -314,6 +315,91 @@ export const SettingsSchema = z.object({
             intervalMinutes: z.number().int().min(1).default(60),
         })
         .optional(),
+    multiInstance: z
+        .object({
+            enabled: z.boolean().default(false),
+            role: z.enum(['main', 'secondary']).default('main'),
+            id: z
+                .string()
+                .min(1, 'Instance ID must not be empty')
+                .regex(
+                    /^[a-zA-Z0-9_-]+$/,
+                    'Instance ID may only contain letters, numbers, hyphens, and underscores',
+                )
+                .optional(),
+            secret: z.string().optional(),
+            // Remote secondary workers must connect to the main coordinator using an
+            // origin-only https:// URL (no path/query/hash) so the shared secret is
+            // never transmitted in plaintext and the Socket.IO namespace is preserved.
+            // Plaintext http:// is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]).
+            mainUrl: z.url().optional(),
+            namespace: z
+                .string()
+                .startsWith('/', 'Namespace must start with /')
+                .refine(
+                    (val): boolean => val !== '/',
+                    'Namespace must not be "/" (reserved for web integration)',
+                )
+                .default('/multi-instance'),
+            requestTimeoutMs: z.number().int().positive().default(15000),
+        })
+        .optional(),
+}).superRefine((data, ctx): void => {
+    const mi = data.multiInstance;
+    if (!mi?.enabled) return;
+    if (!mi.secret || mi.secret.trim().length < 32) {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['multiInstance', 'secret'],
+            message: 'Multi-instance secret must be at least 32 characters',
+        });
+    } else if (mi.secret.trim() === 'Type a secure random string here') {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['multiInstance', 'secret'],
+            message:
+                'You must replace the default multi-instance secret placeholder with a secure random string.',
+        });
+    }
+    if (mi.role === 'main' && !data.features.web.enabled) {
+        ctx.addIssue({
+            code: 'custom',
+            path: ['features', 'web', 'enabled'],
+            message:
+                'Web integration must be enabled when running as a multi-instance main coordinator.',
+        });
+    }
+    if (mi.role === 'secondary') {
+        if (!mi.mainUrl) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'mainUrl'],
+                message:
+                    'mainUrl is required when running as a multi-instance secondary worker.',
+            });
+        } else if (!isSecureOrLoopbackMultiInstanceUrl(mi.mainUrl)) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'mainUrl'],
+                message:
+                    'Remote secondary workers must use an origin-only https:// mainUrl with no path, query, or fragment (http:// is only allowed for localhost/127.0.0.1/[::1]).',
+            });
+        }
+        if (!mi.id) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'id'],
+                message:
+                    'An explicit instance ID is required when running as a multi-instance secondary worker.',
+            });
+        } else if (mi.id === 'main') {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['multiInstance', 'id'],
+                message: 'Secondary instance ID must not be "main".',
+            });
+        }
+    }
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;

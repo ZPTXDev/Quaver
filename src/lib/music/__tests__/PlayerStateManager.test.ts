@@ -4,12 +4,14 @@ import { loggerMock, testSettings } from '../../../../vitest.setup';
 const fsMock = vi.hoisted(() => ({
     readFile: vi.fn(),
     writeFile: vi.fn(),
+    rename: vi.fn(),
     unlink: vi.fn(),
 }));
 
 vi.mock('node:fs/promises', () => ({
     readFile: fsMock.readFile,
     writeFile: fsMock.writeFile,
+    rename: fsMock.rename,
     unlink: fsMock.unlink,
 }));
 
@@ -17,6 +19,7 @@ describe('PlayerStateManager', () => {
     beforeEach(() => {
         fsMock.readFile.mockReset();
         fsMock.writeFile.mockReset().mockResolvedValue(undefined);
+        fsMock.rename.mockReset().mockResolvedValue(undefined);
         fsMock.unlink.mockReset().mockResolvedValue(undefined);
         testSettings.sessionRecovery.maxAge = 3600;
         testSettings.sessionRecovery.maxAttempts = 2;
@@ -42,7 +45,7 @@ describe('PlayerStateManager', () => {
         expect(loggerMock.error).toHaveBeenCalledTimes(1);
     });
 
-    it('deletes before saving, ignores ENOENT on delete, and logs non-ENOENT fs failures', async () => {
+    it('saves atomically via temp file + rename, preserves snapshot on failure, ignores ENOENT on delete, and logs non-ENOENT fs failures', async () => {
         const { PlayerStateManager } = await import('../PlayerStateManager');
         const manager = new PlayerStateManager();
 
@@ -58,12 +61,23 @@ describe('PlayerStateManager', () => {
         expect(loggerMock.error).toHaveBeenCalledTimes(1);
 
         fsMock.unlink.mockResolvedValue(undefined);
+        await manager.save({ savedAt: 400, attempts: 0 });
+        expect(fsMock.writeFile).toHaveBeenCalledTimes(1);
+        const writtenTmpPath = fsMock.writeFile.mock.calls[0][0] as string;
+        expect(writtenTmpPath).toMatch(/^states\.json\.tmp\./);
+        expect(fsMock.writeFile.mock.calls[0][1]).toBe(
+            JSON.stringify({ savedAt: 400, attempts: 0 }, null, 4),
+        );
+        expect(fsMock.rename).toHaveBeenCalledWith(writtenTmpPath, 'states.json');
+
+        fsMock.unlink.mockClear();
         fsMock.writeFile.mockRejectedValueOnce(new Error('ENOSPC'));
-        await manager.save({ savedAt: 500, attempts: 1 });
-        expect(fsMock.unlink).toHaveBeenCalledWith('states.json');
-        expect(fsMock.writeFile).toHaveBeenCalledWith(
-            'states.json',
-            JSON.stringify({ savedAt: 500, attempts: 1 }, null, 4),
+        await expect(
+            manager.save({ savedAt: 500, attempts: 1 }),
+        ).rejects.toThrow('ENOSPC');
+        expect(fsMock.unlink).not.toHaveBeenCalledWith('states.json');
+        expect(fsMock.unlink).toHaveBeenCalledWith(
+            expect.stringMatching(/^states\.json\.tmp\./),
         );
         expect(loggerMock.error).toHaveBeenCalledTimes(2);
     });

@@ -1,10 +1,20 @@
 import { logger } from '#src/lib/logger';
+import { getSecondaryInstanceFileSuffix } from '#src/lib/multiInstance/filename';
 import type { PlayerStatesRecord } from '#src/lib/music/types';
 import { settings } from '#src/lib/util';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 
 export class PlayerStateManager {
-    private readonly filePath = 'states.json';
+    private readonly filePath: string;
+
+    constructor(filePath?: string) {
+        if (filePath) {
+            this.filePath = filePath;
+        } else {
+            const suffix = getSecondaryInstanceFileSuffix();
+            this.filePath = suffix ? `states-${suffix}.json` : 'states.json';
+        }
+    }
 
     async read(): Promise<PlayerStatesRecord> {
         try {
@@ -19,11 +29,14 @@ export class PlayerStateManager {
     }
 
     async save(states: PlayerStatesRecord): Promise<void> {
-        await this.delete();
+        const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
         try {
-            await writeFile(this.filePath, JSON.stringify(states, null, 4));
+            await writeFile(tmpPath, JSON.stringify(states, null, 4));
+            await rename(tmpPath, this.filePath);
         } catch (error) {
+            await unlink(tmpPath).catch((): void => undefined);
             logger.error(error);
+            throw error;
         }
     }
 

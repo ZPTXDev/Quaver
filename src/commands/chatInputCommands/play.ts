@@ -266,6 +266,7 @@ export default new ChatInputCommandHandler()
             textChannel: interaction.channel as QuaverChannels,
             voiceChannelId: (interaction.member as GuildMember).voice.channelId,
             replyHandler: interaction.replyHandler,
+            interactionId: interaction.id,
         });
         if (!player) return;
         const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;

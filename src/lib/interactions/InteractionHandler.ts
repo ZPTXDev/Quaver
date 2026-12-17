@@ -155,6 +155,74 @@ export class InteractionHandler {
         );
     }
 
+    private async tryRouteMultiInstance(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+    ): Promise<{ handled: boolean; localAllocationId?: string }> {
+        const isRemote = Boolean(
+            (interaction as unknown as { __isRemote?: boolean }).__isRemote,
+        );
+        if (isRemote || !this.client.multiInstanceService) {
+            return { handled: false };
+        }
+
+        const decision =
+            await this.client.multiInstanceService.routeInteraction(
+                interaction,
+            );
+        if (decision.kind === 'local') {
+            return { handled: false, localAllocationId: decision.allocationId };
+        }
+
+        if (decision.kind === 'remote') {
+            this.log(
+                interaction,
+                `Forwarding interaction to secondary instance '${decision.instanceId}'`,
+            );
+            const ok =
+                await this.client.multiInstanceService.dispatchInteraction(
+                    decision.instanceId,
+                    interaction,
+                );
+            if (!ok && !interaction.isAutocomplete()) {
+                await this.replyWithErrorLocale(
+                    interaction,
+                    guild,
+                    'DISCORD.GENERIC_ERROR',
+                );
+            }
+            return { handled: true };
+        }
+
+        this.log(
+            interaction,
+            `Multi-instance routing failed: ${decision.localeKey}`,
+        );
+        if (!interaction.isAutocomplete()) {
+            await this.replyWithErrorLocale(
+                interaction,
+                guild,
+                decision.localeKey,
+            );
+        }
+        return { handled: true };
+    }
+
+    private async replyWithErrorLocale(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+        localeKey: Parameters<typeof getLocaleString>[1],
+    ): Promise<void> {
+        if (interaction.isAutocomplete()) return;
+        interaction.replyHandler = new ReplyHandler(interaction);
+        await interaction.replyHandler.reply(
+            guild
+                ? guild.locale(localeKey)
+                : getLocaleString(settings.defaultLocaleCode, localeKey),
+            { type: MessageOptionsBuilderType.Error },
+        );
+    }
+
     async handle(
         interaction: QuaverInteraction<AllInteractions>,
     ): Promise<void> {
@@ -164,6 +232,27 @@ export class InteractionHandler {
         const guild = interaction.guild?.id
             ? await QuaverGuild.wrap(interaction.guild)
             : null;
+        const routing = await this.tryRouteMultiInstance(interaction, guild);
+        if (routing.handled) {
+            return;
+        }
+        try {
+            await this.executeLocalInteraction(interaction, guild, type);
+        } finally {
+            if (routing.localAllocationId && interaction.guildId) {
+                this.client.multiInstanceService?.releaseLocalAllocation(
+                    interaction.guildId,
+                    routing.localAllocationId,
+                );
+            }
+        }
+    }
+
+    private async executeLocalInteraction(
+        interaction: QuaverInteraction<AllInteractions>,
+        guild: QuaverGuild | null,
+        type: InteractionType,
+    ): Promise<void> {
         this.log(interaction, 'Processing interaction');
         const handlerMap = this.handlers[type];
         if (!handlerMap) {
@@ -216,6 +305,24 @@ export class InteractionHandler {
                     );
                     return;
                 }
+            }
+        }
+        if (
+            (interaction as unknown as { __isRemote?: boolean }).__isRemote &&
+            this.client.multiInstanceWorker &&
+            !interaction.isAutocomplete()
+        ) {
+            const active =
+                await this.client.multiInstanceWorker.confirmInteractionActive(
+                    interaction.id,
+                );
+            if (!active) {
+                this.log(
+                    interaction,
+                    'Remote interaction canceled or expired before execution',
+                    'warn',
+                );
+                return;
             }
         }
         try {

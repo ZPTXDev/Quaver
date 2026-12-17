@@ -49,20 +49,28 @@ export class QuaverPlayerManager<
                 `Unsupported QuaverPlayerJSON version: ${data.version}`,
             );
         }
-        const player = this.create(guild);
         const channel = await guild.channels.fetch(data.textChannelId);
+        const hadExisting = this.has(guild.id);
+        const player = this.create(guild);
         player.queue.channel = channel as QuaverChannels;
 
-        this.restoreQueueState(player, data);
-        this.restoreMemoryState(player, data);
-        player.sessionLogs = data.sessionLogs ? [...data.sessionLogs] : [];
+        try {
+            this.restoreQueueState(player, data);
+            this.restoreMemoryState(player, data);
+            player.sessionLogs = data.sessionLogs ? [...data.sessionLogs] : [];
 
-        await this.restoreEffectsAndPlayback(player, data, resumed);
+            await this.restoreEffectsAndPlayback(player, data, resumed);
 
-        if (player.memory.shuffle || player.memory.alternate) {
-            player.recomputeQueue();
+            if (player.memory.shuffle || player.memory.alternate) {
+                player.recomputeQueue();
+            }
+            return player;
+        } catch (error) {
+            if (!hadExisting && this.cache.get(guild.id) === player) {
+                this.cache.delete(guild.id);
+            }
+            throw error;
         }
-        return player;
     }
 
     /**
@@ -111,24 +119,32 @@ export class QuaverPlayerManager<
         resumed: boolean,
     ): Promise<void> {
         if (resumed) {
-            await player.fetch();
-            player.memory.bassboost = data.effects.bassboost;
-            player.memory.nightcore = data.effects.nightcore;
-            player.effects.sync([
-                ...(data.effects.bassboost ? [QUAVER_EFFECTS.bassboost] : []),
-                ...(data.effects.nightcore ? [QUAVER_EFFECTS.nightcore] : []),
-            ]);
-        } else {
-            if (data.effects.bassboost !== player.memory.bassboost) {
-                await player.setBassboost(data.effects.bassboost);
+            const foundOnSession = await player.fetch();
+            const sessionMatches =
+                !player.node?.ws?.session?.id ||
+                !player.api?.session?.id ||
+                player.node.ws.session.id === player.api.session.id;
+            if (foundOnSession && sessionMatches) {
+                player.restoredFromResumedSession = true;
+                player.memory.bassboost = data.effects.bassboost;
+                player.memory.nightcore = data.effects.nightcore;
+                player.effects.sync([
+                    ...(data.effects.bassboost ? [QUAVER_EFFECTS.bassboost] : []),
+                    ...(data.effects.nightcore ? [QUAVER_EFFECTS.nightcore] : []),
+                ]);
+                return;
             }
-            if (data.effects.nightcore !== player.memory.nightcore) {
-                await player.setNightcore(data.effects.nightcore);
-            }
-            await player.setVolumeTo(data.volume);
-            if (data.paused && !player.paused) {
-                await player.setPause(true);
-            }
+        }
+        player.restoredFromResumedSession = false;
+        if (data.effects.bassboost !== player.memory.bassboost) {
+            await player.setBassboost(data.effects.bassboost);
+        }
+        if (data.effects.nightcore !== player.memory.nightcore) {
+            await player.setNightcore(data.effects.nightcore);
+        }
+        await player.setVolumeTo(data.volume);
+        if (data.paused && !player.paused) {
+            await player.setPause(true);
         }
     }
 

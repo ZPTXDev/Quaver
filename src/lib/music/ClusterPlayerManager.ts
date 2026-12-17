@@ -248,6 +248,21 @@ export class ClusterPlayerManager implements PlayerManager<QuaverNode> {
     }
 
     /**
+     * Detach a cached player entry only if it is still the exact instance for guildId.
+     */
+    detachPlayerIfSame(
+        guildId: string,
+        target: QuaverPlayer<QuaverNode>,
+    ): void {
+        const node = this.getNodeForGuild(guildId);
+        if (!node) return;
+        if (node.players.cache.get(guildId) === target) {
+            node.players.cache.delete(guildId);
+            this.guildNodeMap.delete(guildId);
+        }
+    }
+
+    /**
      * Destroy player(s)
      */
     destroy(guild: Identifiable, force?: boolean): Promise<boolean>;

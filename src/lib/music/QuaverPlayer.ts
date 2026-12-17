@@ -4,8 +4,9 @@ import {
     type MessageOptionsBuilderOptions,
     MessageOptionsBuilderType,
 } from '#src/lib/ReplyHandler';
-import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
+import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
+import { withGuildStayLock } from '#src/lib/multiInstance/smartQueueLock';
 import { updateHandler } from '#src/lib/state';
 import { buildMessageOptions, getTrackMarkdownLocaleString, type QuaverChannels, type QuaverSong, settings, } from '#src/lib/util';
 import { LoopType, QuaverQueue } from './QuaverQueue';
@@ -151,6 +152,7 @@ export class QuaverPlayer<
         serverMute?: boolean;
         serverDeaf?: boolean;
     } = {};
+    restoredFromResumedSession?: boolean;
     // overriding native queue type
     queue!: QuaverQueue;
     memory: {
@@ -452,17 +454,64 @@ export class QuaverPlayer<
         if (!this.queue.channel?.id) {
             return PlayerResponse.QueueChannelMissing;
         }
-        this.logSessionEvent('STAY', actor, enabled ? 'ENABLED' : 'DISABLED');
-        await guild.settings.set('stay.enabled', enabled);
-        if (enabled) {
-            await guild.settings.set('stay.channel', this.voice.channelId);
-            await guild.settings.set('stay.text', this.queue.channel.id);
+        return withGuildStayLock(
+            this.guild.id,
+            async (): Promise<PlayerResponse> => {
+                this.logSessionEvent(
+                    'STAY',
+                    actor,
+                    enabled ? 'ENABLED' : 'DISABLED',
+                );
+                await guild.settings.set('stay.enabled', enabled);
+                const stayChannelId = enabled ? this.voice.channelId : null;
+                if (enabled) {
+                    await guild.settings.set(
+                        'stay.channel',
+                        this.voice.channelId,
+                    );
+                    await guild.settings.set(
+                        'stay.text',
+                        this.queue.channel.id,
+                    );
+                }
+                this.reconcileStayTimeout(guild, enabled, stayChannelId);
+                guild.sendWebUpdate('stayFeatureUpdate', { enabled });
+                this.client.multiInstanceService?.broadcastStayUpdate(
+                    guild.id,
+                    enabled,
+                    stayChannelId,
+                );
+                return PlayerResponse.Success;
+            },
+        );
+    }
+
+    /**
+     * Reconcile this player's inactivity timer with the guild-wide Stay setting.
+     * Clears the standard inactivity timeout if this session owns Stay, or starts
+     * one if the player is idle and no longer protected by Stay.
+     */
+    reconcileStayTimeout(
+        guild: QuaverGuild<Initialized> & Guild,
+        stayEnabled: boolean,
+        stayChannelId: string | null,
+    ): void {
+        const ownsStay =
+            stayEnabled &&
+            Boolean(stayChannelId) &&
+            this.voice.channelId === stayChannelId;
+        if (ownsStay) {
             if (this.timeout.standard) {
                 clearTimeout(this.timeout.standard);
                 delete this.timeout.standard;
-                guild.sendWebUpdate('timeoutUpdate', !!this.timeout.standard);
+                guild.sendWebUpdate('timeoutUpdate', false);
             }
-        } else if (!this.queue.current || (!this.playing && !this.paused)) {
+            return;
+        }
+        if (
+            (!this.queue.current || (!this.playing && !this.paused)) &&
+            !this.timeout.pause
+        ) {
             if (this.timeout.standard) clearTimeout(this.timeout.standard);
             this.timeout.standard = setTimeout(
                 (p, g): void => {
@@ -482,8 +531,6 @@ export class QuaverPlayer<
             this.timeout.end = Date.now() + 30 * 60 * 1000;
             guild.sendWebUpdate('timeoutUpdate', this.timeout.end);
         }
-        guild.sendWebUpdate('stayFeatureUpdate', { enabled });
-        return PlayerResponse.Success;
     }
 
     /**
@@ -574,8 +621,20 @@ export class QuaverPlayer<
         actor?: { id: string; tag: string } | string | null,
     ): Promise<PlayerResponse> {
         const guild = await QuaverGuild.wrap(this.guild);
-        if (await guild.settings.get('stay.enabled') && await guild.features.isFeatureActive('stay')) {
-            return PlayerResponse.FeatureConflict;
+        if (
+            (await guild.settings.get('stay.enabled')) &&
+            (await guild.features.isFeatureActive('stay'))
+        ) {
+            const stayChannelId =
+                await guild.settings.get<Snowflake>('stay.channel');
+            const currentChannelId = this.voice.channelId ?? channelId;
+            if (
+                !stayChannelId ||
+                !currentChannelId ||
+                currentChannelId === stayChannelId
+            ) {
+                return PlayerResponse.FeatureConflict;
+            }
         }
         this.logSessionEvent('DISCONNECT', actor);
         clearTimeout(this.timeout.standard);
@@ -778,21 +837,38 @@ export class QuaverPlayer<
      * @param position - The position of the track.
      * @param actor - The user who triggered the change.
      * @param showArtist - Whether to include the artist name in the session log.
+     * @param expectedTrackId - Optional authorized track ID to verify at mutation time.
+     * @param prewrappedGuild - Optional already-wrapped guild to avoid an extra async lookup before mutation.
      * @returns Whether the track was removed.
      */
     async removeQueuedTrack(
         position: number,
         actor?: { id: string; tag: string } | string | null,
         showArtist = false,
+        expectedTrackId?: string,
+        prewrappedGuild?: QuaverGuild<Initialized> & Guild,
     ): Promise<PlayerResponse> {
         if (this.queue.tracks.length === 0)
             return PlayerResponse.QueueInsufficientTracks;
-        if (position < 1 || position > this.queue.tracks.length)
+        if (!expectedTrackId && (position < 1 || position > this.queue.tracks.length))
             return PlayerResponse.InputOutOfRange;
-        const guild = await QuaverGuild.wrap(this.guild);
+        const guild = prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
         const transformsActive = this.memory.shuffle || this.memory.alternate;
         const visible = this.queue.tracks;
-        const removedSong = visible[position - 1];
+        let targetIndex: number;
+        if (expectedTrackId !== undefined) {
+            targetIndex = visible.findIndex(
+                (s): boolean => s.id === expectedTrackId,
+            );
+            if (targetIndex === -1) return PlayerResponse.InputOutOfRange;
+        } else {
+            if (visible.length === 0)
+                return PlayerResponse.QueueInsufficientTracks;
+            if (position < 1 || position > visible.length)
+                return PlayerResponse.InputOutOfRange;
+            targetIndex = position - 1;
+        }
+        const removedSong = visible[targetIndex];
         this.logSessionEvent(
             'QUEUE_REMOVE',
             actor,
@@ -800,7 +876,7 @@ export class QuaverPlayer<
                 ? getTrackMarkdownLocaleString(removedSong, showArtist)
                 : null,
         );
-        this.queue.remove(position - 1);
+        this.queue.remove(targetIndex);
         if (transformsActive && this.memory.originalQueue) {
             // Remove from canonical order
             const base = this.memory.originalQueue;
@@ -981,11 +1057,13 @@ export class QuaverPlayer<
      * Toggle alternating (smart queue).
      * @param enabled - Whether to enable alternating.
      * @param actor - The user who triggered the change.
+     * @param suppressWebUpdate - If true, skip emitting smartQueueFeatureUpdate (still emits queueUpdate).
      * @returns Whether alternating was enabled.
      */
     async setAlternate(
         enabled: boolean,
         actor?: { id: string; tag: string } | string | null,
+        suppressWebUpdate = false,
     ): Promise<PlayerResponse> {
         const guild = await QuaverGuild.wrap(this.guild);
         if (!settings.features.smartqueue.enabled) {
@@ -1023,7 +1101,9 @@ export class QuaverPlayer<
         } else {
             this.recomputeQueue();
         }
-        guild.sendWebUpdate('smartQueueFeatureUpdate', { enabled });
+        if (!suppressWebUpdate) {
+            guild.sendWebUpdate('smartQueueFeatureUpdate', { enabled });
+        }
         guild.sendWebUpdate('queueUpdate', this.decorateQueue());
         return PlayerResponse.Success;
     }
