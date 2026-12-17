@@ -28,7 +28,7 @@
     "wanakana": "^5.3.1",
     "winston": "^3.19.0",
     "winston-loki": "^6.1.4",
-    "ws": "^8.19.0",
+    "ws": "^8.23.2",
     "yocto-spinner": "^1.2.2",
     "yoctocolors": "^2.2.0",
     "zod": "^4.6.7"
