@@ -192,6 +192,35 @@ async function verifyAddBeforeMutation(
     return Response.Success;
 }
 
+async function resolvePlayerForAdd(
+    client: QuaverClient,
+    guild: WrappedGuild,
+    member: GuildMember,
+    targetVoiceChannelId: Snowflake,
+): Promise<
+    | { status: Response.Success; player: QuaverPlayer<QuaverNode> }
+    | { status: Response }
+> {
+    const existingPlayer = client.music.players.cache.get(guild.id);
+    if (existingPlayer?.voice.connected) {
+        if (
+            existingPlayer.voice.channelId &&
+            existingPlayer.voice.channelId !== targetVoiceChannelId
+        ) {
+            return { status: Response.ChannelMismatchError };
+        }
+        return { status: Response.Success, player: existingPlayer };
+    }
+    const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
+        member.voice.channel) as QuaverChannels;
+    const player = await guild.getPlayer({
+        textChannel: targetChannel,
+        voiceChannelId: targetVoiceChannelId,
+    });
+    if (!player) return { status: Response.GenericError };
+    return { status: Response.Success, player };
+}
+
 async function handleAddUpdate(
     client: QuaverClient,
     guild: WrappedGuild,
@@ -231,27 +260,20 @@ async function handleAddUpdate(
 
     const targetVoiceChannelId =
         options?.expectedVoiceChannelId ?? member.voice.channelId;
-    const existingPlayer = client.music.players.cache.get(guild.id);
-    let player: QuaverPlayer<QuaverNode> | undefined;
-    if (existingPlayer?.voice.connected) {
-        if (
-            existingPlayer.voice.channelId &&
-            existingPlayer.voice.channelId !== targetVoiceChannelId
-        ) {
-            return Response.ChannelMismatchError;
-        }
-        player = existingPlayer;
-    } else {
-        const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
-            member.voice.channel) as QuaverChannels;
-        player = await guild.getPlayer({
-            textChannel: targetChannel,
-            voiceChannelId: targetVoiceChannelId,
-        });
+    const playerResolution = await resolvePlayerForAdd(
+        client,
+        guild,
+        member,
+        targetVoiceChannelId,
+    );
+    if (
+        playerResolution.status !== Response.Success ||
+        !('player' in playerResolution)
+    ) {
+        return playerResolution.status;
     }
-    if (!player) return Response.GenericError;
 
-    const addResult = await player.addTracksToQueue(
+    const addResult = await playerResolution.player.addTracksToQueue(
         resolvedTracks.tracks,
         user.id,
         false,
@@ -260,7 +282,7 @@ async function handleAddUpdate(
     if (addResult === PlayerResponse.RestartInProgress) {
         return Response.GenericError;
     }
-    guild.sendWebUpdate('queueUpdate', player.decorateQueue());
+    guild.sendWebUpdate('queueUpdate', playerResolution.player.decorateQueue());
     return Response.Success;
 }
 

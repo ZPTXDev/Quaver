@@ -1,3 +1,4 @@
+import type { QuaverClient } from '#src/lib';
 import { data } from '#src/lib/data';
 import {
     QuaverGuild,
@@ -13,6 +14,80 @@ import type { APIGuild, APIUser, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
 import { WEB_DASHBOARD_CAPABILITIES } from './version';
 
+const WEB_SETTINGS_FEATURES: WhitelistedFeatures[] = [
+    'autolyrics',
+    'autoplay',
+    'smartqueue',
+    'stay',
+];
+
+async function handleInstancesRequest(
+    client: QuaverClient,
+    guildId: Snowflake,
+    userId?: Snowflake,
+): Promise<Record<string, unknown>> {
+    if (client.multiInstanceService) {
+        return client.multiInstanceService.getGuildInstances(guildId, userId);
+    }
+    const summary = getLocalGuildPlaybackSummary(client, guildId);
+    return {
+        instances: [
+            {
+                instanceId: 'main',
+                botUserId: client.user?.id ?? null,
+                botTag: client.user?.tag ?? 'Quaver',
+                role: 'main',
+                ...summary,
+            },
+        ],
+        recommendedInstanceId: 'main',
+    };
+}
+
+async function handlePlayerRequest(
+    client: QuaverClient,
+    guildId: Snowflake,
+    instanceId?: string,
+): Promise<{ ok: true; response: unknown } | { ok: false }> {
+    const mainId = client.multiInstanceService?.getMainInstanceId() ?? 'main';
+    if (instanceId && instanceId !== mainId && client.multiInstanceService) {
+        const remote = await client.multiInstanceService.requestSecondaryPlayer(
+            instanceId,
+            guildId,
+        );
+        if (!remote.ok) return { ok: false };
+        return { ok: true, response: remote.player };
+    }
+    const player = await client.music.players.fetch(guildId);
+    return {
+        ok: true,
+        response: serializeWebPlayerState(client, guildId, player, mainId),
+    };
+}
+
+async function handleSettingsRequest(
+    client: QuaverClient,
+    guildId: Snowflake,
+): Promise<Record<string, { enabled: boolean; whitelisted: boolean }>> {
+    const guild = await QuaverGuild.wrap(client.guilds.cache.get(guildId));
+    const result: Record<string, { enabled: boolean; whitelisted: boolean }> =
+        {};
+    const enabledFeatures = WEB_SETTINGS_FEATURES.filter(
+        (feat): boolean => settings.features[feat].enabled,
+    );
+    for (const feature of enabledFeatures) {
+        const settingKey = `settings.${feature}${feature === 'stay' ? '.enabled' : ''}`;
+        const enabled = Boolean(await data.guild.get<boolean>(guildId, settingKey));
+        const whitelistedStatus = await guild.features.checkWhitelisted(feature);
+        const whitelisted = ![
+            WhitelistStatus.NotWhitelisted,
+            WhitelistStatus.Expired,
+        ].includes(whitelistedStatus);
+        result[feature] = { enabled, whitelisted };
+    }
+    return result;
+}
+
 export default {
     name: 'request',
     once: false,
@@ -25,107 +100,34 @@ export default {
         instanceId?: string,
     ): Promise<void> {
         const { client } = await import('#src/main');
-        if (!socket.guilds) return callback({ status: 'error-auth' });
-        if (!socket.guilds.find((guild): boolean => guild.id === guildId)) {
+        if (!socket.guilds?.some((guild): boolean => guild.id === guildId)) {
             return callback({ status: 'error-auth' });
         }
         if (!client.guilds.cache.get(guildId)) {
             return callback({ status: 'error-generic' });
         }
-        let response;
+        let response: unknown;
         switch (item) {
-            case 'instances': {
-                if (client.multiInstanceService) {
-                    response =
-                        await client.multiInstanceService.getGuildInstances(
-                            guildId,
-                            socket.user?.id,
-                        );
-                } else {
-                    const summary = getLocalGuildPlaybackSummary(
-                        client,
-                        guildId,
-                    );
-                    response = {
-                        instances: [
-                            {
-                                instanceId: 'main',
-                                botUserId: client.user?.id ?? null,
-                                botTag: client.user?.tag ?? 'Quaver',
-                                role: 'main',
-                                ...summary,
-                            },
-                        ],
-                        recommendedInstanceId: 'main',
-                    };
-                }
-                break;
-            }
-            case 'player': {
-                const mainId =
-                    client.multiInstanceService?.getMainInstanceId() ?? 'main';
-                if (
-                    instanceId &&
-                    instanceId !== mainId &&
-                    client.multiInstanceService
-                ) {
-                    const remote =
-                        await client.multiInstanceService.requestSecondaryPlayer(
-                            instanceId,
-                            guildId,
-                        );
-                    if (!remote.ok) {
-                        return callback({ status: 'error-generic' });
-                    }
-                    response = remote.player;
-                } else {
-                    const player = await client.music.players.fetch(guildId);
-                    response = serializeWebPlayerState(
-                        client,
-                        guildId,
-                        player,
-                        mainId,
-                    );
-                }
-                break;
-            }
-            case 'settings': {
-                const guild = await QuaverGuild.wrap(
-                    client.guilds.cache.get(guildId),
+            case 'instances':
+                response = await handleInstancesRequest(
+                    client,
+                    guildId,
+                    socket.user?.id,
                 );
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                response = {} as any;
-                for (const feature of [
-                    'autolyrics',
-                    'autoplay',
-                    'smartqueue',
-                    'stay',
-                ].filter(
-                    (feat: WhitelistedFeatures): boolean =>
-                        settings.features[feat].enabled,
-                )) {
-                    response[feature] = {
-                        enabled: !!(await data.guild.get<boolean>(
-                            guildId,
-                            `settings.${feature}${
-                                feature === 'stay' ? '.enabled' : ''
-                            }`,
-                        )),
-                        whitelisted: false,
-                    };
-                    const whitelisted = await guild.features.checkWhitelisted(
-                        feature as WhitelistedFeatures,
-                    );
-                    if (
-                        ![
-                            WhitelistStatus.NotWhitelisted,
-                            WhitelistStatus.Expired,
-                        ].includes(whitelisted)
-                    ) {
-                        response[feature].whitelisted = true;
-                    }
-                }
+                break;
+            case 'player': {
+                const playerRes = await handlePlayerRequest(
+                    client,
+                    guildId,
+                    instanceId,
+                );
+                if (!playerRes.ok) return callback({ status: 'error-generic' });
+                response = playerRes.response;
+                break;
             }
+            case 'settings':
+                response = await handleSettingsRequest(client, guildId);
+                break;
         }
         return callback({
             status: 'success',
