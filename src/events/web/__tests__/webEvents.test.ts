@@ -41,6 +41,7 @@ vi.mock('#src/lib/util', async (importOriginal) => {
 import requestEvent from '../request';
 import searchEvent from '../search';
 import updateEvent, { Response, UpdateItemType } from '../update';
+import versionEvent from '../version';
 import { RequesterStatus } from '#src/lib/util';
 
 describe('web socket events (search, request, update)', () => {
@@ -259,6 +260,17 @@ describe('web socket events (search, request, update)', () => {
             }),
         );
         expect(cb.mock.calls[0][0].tracks).toHaveLength(10);
+    });
+
+    it('returns version, official flag, and capabilities from web version event', async () => {
+        const cb = vi.fn();
+        await versionEvent.execute({} as any, cb);
+        expect(cb).toHaveBeenCalledWith({
+            status: 'success',
+            version: '8.0.0-next.149',
+            official: true,
+            capabilities: ['search', 'skipto', 'move', 'clear', 'disconnect'],
+        });
     });
 
     it('returns dashboard capabilities from web request event', async () => {

@@ -3,6 +3,7 @@ import { QuaverGuild, type WhitelistedFeatures, WhitelistStatus, } from '#src/li
 import { type QuaverSong, settings, version } from '#src/lib/util';
 import type { APIGuild, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
+import { WEB_DASHBOARD_CAPABILITIES } from './version';
 
 export default {
     name: 'request',
@@ -121,7 +122,7 @@ export default {
             status: 'success',
             response,
             version: version.version,
-            capabilities: ['search', 'skipto', 'move', 'clear', 'disconnect'],
+            capabilities: [...WEB_DASHBOARD_CAPABILITIES],
         });
     },
 };
