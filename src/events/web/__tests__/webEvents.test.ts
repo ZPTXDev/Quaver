@@ -28,6 +28,7 @@ vi.mock('#src/lib/util', async (importOriginal) => {
     };
 });
 
+import fetchguildsEvent from '../fetchguilds';
 import requestEvent from '../request';
 import searchEvent from '../search';
 import updateEvent, { Response, UpdateItemType } from '../update';
@@ -344,6 +345,33 @@ describe('web socket events (search, request, update, version)', () => {
             expect.objectContaining({
                 status: 'success',
                 capabilities: ['search', 'skipto', 'move', 'clear', 'disconnect'],
+            }),
+        );
+    });
+
+    it('reports userInVoiceWithBot and userVoiceInstanceId from fetchguilds when user shares voice with Quaver', async () => {
+        guild.voiceStates = {
+            cache: new Collection([['u-1', { channelId: 'vc-1' }]]),
+        };
+        mockState.client.music.players.cache = new Collection([['g-1', player]]);
+        const cb = vi.fn();
+        await fetchguildsEvent.execute(
+            {
+                guilds: [{ id: 'g-1', name: 'Guild 1' }],
+                user: { id: 'u-1', username: 'Max' },
+            } as any,
+            cb,
+        );
+        expect(cb).toHaveBeenCalledWith(
+            expect.objectContaining({
+                status: 'success',
+                guilds: [
+                    expect.objectContaining({
+                        id: 'g-1',
+                        userInVoiceWithBot: true,
+                        userVoiceInstanceId: 'main',
+                    }),
+                ],
             }),
         );
     });
