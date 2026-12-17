@@ -97,6 +97,7 @@ export default new ButtonHandler()
                 voiceChannelId: (interaction.member as GuildMember).voice
                     .channelId,
                 replyHandler: interaction.replyHandler,
+                interactionId: interaction.id,
             });
             if (!player) return;
             const position = await player.addTracksToQueue(

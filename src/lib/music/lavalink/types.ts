@@ -433,6 +433,7 @@ export interface LavalinkWSClientOptions {
     reconnecting?: false | LavalinkWSClientReconnectOptions;
     userId?: string;
     clientName?: string;
+    heartbeatIntervalMs?: number;
 }
 
 export interface LavalinkWSClientConnectOptions {

@@ -4,8 +4,10 @@ import {
     type MessageOptionsBuilderOptions,
     MessageOptionsBuilderType,
 } from '#src/lib/ReplyHandler';
-import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
+import { data } from '#src/lib/data';
+import { type Initialized, QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { logger } from '#src/lib/logger';
+import { withGuildStayLock } from '#src/lib/multiInstance/smartQueueLock';
 import { updateHandler } from '#src/lib/state';
 import { buildMessageOptions, getTrackMarkdownLocaleString, type QuaverChannels, type QuaverSong, settings, } from '#src/lib/util';
 import { LoopType, QuaverQueue } from './QuaverQueue';
@@ -151,6 +153,7 @@ export class QuaverPlayer<
         serverMute?: boolean;
         serverDeaf?: boolean;
     } = {};
+    restoredFromResumedSession?: boolean;
     // overriding native queue type
     queue!: QuaverQueue;
     memory: {
@@ -452,17 +455,64 @@ export class QuaverPlayer<
         if (!this.queue.channel?.id) {
             return PlayerResponse.QueueChannelMissing;
         }
-        this.logSessionEvent('STAY', actor, enabled ? 'ENABLED' : 'DISABLED');
-        await guild.settings.set('stay.enabled', enabled);
-        if (enabled) {
-            await guild.settings.set('stay.channel', this.voice.channelId);
-            await guild.settings.set('stay.text', this.queue.channel.id);
+        return withGuildStayLock(
+            this.guild.id,
+            async (): Promise<PlayerResponse> => {
+                this.logSessionEvent(
+                    'STAY',
+                    actor,
+                    enabled ? 'ENABLED' : 'DISABLED',
+                );
+                await guild.settings.set('stay.enabled', enabled);
+                const stayChannelId = enabled ? this.voice.channelId : null;
+                if (enabled) {
+                    await guild.settings.set(
+                        'stay.channel',
+                        this.voice.channelId,
+                    );
+                    await guild.settings.set(
+                        'stay.text',
+                        this.queue.channel.id,
+                    );
+                }
+                this.reconcileStayTimeout(guild, enabled, stayChannelId);
+                guild.sendWebUpdate('stayFeatureUpdate', { enabled });
+                this.client.multiInstanceService?.broadcastStayUpdate(
+                    guild.id,
+                    enabled,
+                    stayChannelId,
+                );
+                return PlayerResponse.Success;
+            },
+        );
+    }
+
+    /**
+     * Reconcile this player's inactivity timer with the guild-wide Stay setting.
+     * Clears the standard inactivity timeout if this session owns Stay, or starts
+     * one if the player is idle and no longer protected by Stay.
+     */
+    reconcileStayTimeout(
+        guild: QuaverGuild<Initialized> & Guild,
+        stayEnabled: boolean,
+        stayChannelId: string | null,
+    ): void {
+        const ownsStay =
+            stayEnabled &&
+            Boolean(stayChannelId) &&
+            this.voice.channelId === stayChannelId;
+        if (ownsStay) {
             if (this.timeout.standard) {
                 clearTimeout(this.timeout.standard);
                 delete this.timeout.standard;
-                guild.sendWebUpdate('timeoutUpdate', !!this.timeout.standard);
+                guild.sendWebUpdate('timeoutUpdate', false);
             }
-        } else if (!this.queue.current || (!this.playing && !this.paused)) {
+            return;
+        }
+        if (
+            (!this.queue.current || (!this.playing && !this.paused)) &&
+            !this.timeout.pause
+        ) {
             if (this.timeout.standard) clearTimeout(this.timeout.standard);
             this.timeout.standard = setTimeout(
                 (p, g): void => {
@@ -482,8 +532,6 @@ export class QuaverPlayer<
             this.timeout.end = Date.now() + 30 * 60 * 1000;
             guild.sendWebUpdate('timeoutUpdate', this.timeout.end);
         }
-        guild.sendWebUpdate('stayFeatureUpdate', { enabled });
-        return PlayerResponse.Success;
     }
 
     /**
@@ -543,18 +591,95 @@ export class QuaverPlayer<
         return PlayerResponse.Success;
     }
 
+    private isUserAloneInVoiceChannel(
+        guild: QuaverGuild<Initialized> & Guild,
+        userId: Snowflake,
+        fallbackChannelId?: Snowflake,
+    ): boolean {
+        const activeChannelId = this.voice.channelId ?? fallbackChannelId;
+        const channel =
+            (activeChannelId
+                ? guild.channels?.cache?.get(activeChannelId)
+                : undefined) ?? guild.members?.cache?.get(userId)?.voice?.channel;
+        if (!channel || !('members' in channel) || !channel.members) {
+            return false;
+        }
+        if (!channel.members.has(userId)) {
+            return false;
+        }
+        return (
+            channel.members.filter((m): boolean => !m.user.bot).size <= 1
+        );
+    }
+
+    private async persistPreAdPlaytime(guildId: Snowflake): Promise<boolean> {
+        if (
+            !this.memory.isAdPlaying ||
+            this.memory.preAdPlaytimeMs === undefined
+        ) {
+            return true;
+        }
+        const preAdPlaytimeMs = this.memory.preAdPlaytimeMs;
+        const persisted = await data.guild.set(
+            guildId,
+            'ads.playtimeMs',
+            preAdPlaytimeMs,
+        );
+        if (!persisted) return false;
+        this.memory.adPlaytimeMs = preAdPlaytimeMs;
+        return true;
+    }
+
+    private findQueuedTrackIndex(
+        position: number,
+        expectedTrackId?: string,
+        expectedTrack?: QuaverSong,
+    ): number {
+        if (expectedTrackId !== undefined) {
+            return this.queue.tracks.findIndex(
+                (t): boolean => t.id === expectedTrackId,
+            );
+        }
+        if (expectedTrack !== undefined) {
+            return this.queue.tracks.findIndex(
+                (t): boolean => t === expectedTrack,
+            );
+        }
+        const index = position - 1;
+        return index >= 0 && index < this.queue.tracks.length ? index : -1;
+    }
+
     /**
      * Clear the queue.
      * @param actor - The user who triggered the change.
+     * @param options - Optional prewrapped guild and required sole requester ID checked right before clearing.
      * @returns Whether the queue was cleared.
      */
     async clearQueue(
         actor?: { id: string; tag: string } | string | null,
+        options?: {
+            prewrappedGuild?: QuaverGuild<Initialized> & Guild;
+            requiredRequesterId?: Snowflake;
+        },
     ): Promise<PlayerResponse> {
         if (this.queue.tracks.length === 0) {
             return PlayerResponse.QueueInsufficientTracks;
         }
-        const guild = await QuaverGuild.wrap(this.guild);
+        const guild =
+            options?.prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
+        // Revalidate synchronously after any await with no intervening await before clear()
+        if (this.queue.tracks.length === 0) {
+            return PlayerResponse.QueueInsufficientTracks;
+        }
+        if (
+            options?.requiredRequesterId &&
+            !this.queue.tracks.every(
+                (track): boolean =>
+                    track.requesterId === options.requiredRequesterId,
+            )
+        ) {
+            return PlayerResponse.InsufficientPermissions;
+        }
         this.logSessionEvent('QUEUE_CLEAR', actor);
         this.queue.clear();
         delete this.memory.originalQueue;
@@ -567,15 +692,54 @@ export class QuaverPlayer<
      * Disconnects and cleans up the player.
      * @param channelId - The channel to disconnect from.
      * @param actor - The user who triggered the change.
+     * @param options - Optional prewrapped guild, occupancy guard, and pre-teardown ad playtime restoration.
      * @returns Whether the player was disconnected.
      */
     async disconnect(
         channelId?: Snowflake,
         actor?: { id: string; tag: string } | string | null,
+        options?: {
+            prewrappedGuild?: QuaverGuild<Initialized> & Guild;
+            requireAloneUserId?: Snowflake;
+            restoreAdPlaytime?: boolean;
+        },
     ): Promise<PlayerResponse> {
-        const guild = await QuaverGuild.wrap(this.guild);
-        if (await guild.settings.get('stay.enabled') && await guild.features.isFeatureActive('stay')) {
-            return PlayerResponse.FeatureConflict;
+        const guild =
+            options?.prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
+        if (
+            (await guild.settings.get('stay.enabled')) &&
+            (await guild.features.isFeatureActive('stay'))
+        ) {
+            const stayChannelId =
+                await guild.settings.get<Snowflake>('stay.channel');
+            const currentChannelId = this.voice.channelId ?? channelId;
+            if (
+                !stayChannelId ||
+                !currentChannelId ||
+                currentChannelId === stayChannelId
+            ) {
+                return PlayerResponse.FeatureConflict;
+            }
+        }
+        const requireAloneUserId = options?.requireAloneUserId;
+        if (
+            requireAloneUserId &&
+            !this.isUserAloneInVoiceChannel(guild, requireAloneUserId, channelId)
+        ) {
+            return PlayerResponse.InsufficientPermissions;
+        }
+        if (
+            options?.restoreAdPlaytime &&
+            !(await this.persistPreAdPlaytime(guild.id))
+        ) {
+            return PlayerResponse.InputInvalid;
+        }
+        // Re-check occupancy synchronously with no intervening await before teardown
+        if (
+            requireAloneUserId &&
+            !this.isUserAloneInVoiceChannel(guild, requireAloneUserId, channelId)
+        ) {
+            return PlayerResponse.InsufficientPermissions;
         }
         this.logSessionEvent('DISCONNECT', actor);
         clearTimeout(this.timeout.standard);
@@ -658,6 +822,7 @@ export class QuaverPlayer<
      * @param newPosition - The new position of the track.
      * @param actor - The user who triggered the change.
      * @param showArtist - Whether to include the artist name in the session log.
+     * @param options - Optional authorized track identity and prewrapped guild to verify at mutation time.
      * @returns Whether the track was moved.
      */
     async moveQueuedTrack(
@@ -665,33 +830,48 @@ export class QuaverPlayer<
         newPosition: number,
         actor?: { id: string; tag: string } | string | null,
         showArtist = false,
+        options?: {
+            expectedTrackId?: string;
+            expectedTrack?: QuaverSong;
+            prewrappedGuild?: QuaverGuild<Initialized> & Guild;
+            suppressWebUpdate?: boolean;
+        },
     ): Promise<PlayerResponse> {
+        const guild =
+            options?.prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
+        // Validate synchronously right before mutating (no intervening await)
         if (this.queue.tracks.length <= 1) {
             return PlayerResponse.QueueInsufficientTracks;
         }
-        if (
-            oldPosition < 1 ||
-            newPosition < 1 ||
-            oldPosition > this.queue.tracks.length ||
-            newPosition > this.queue.tracks.length
-        ) {
-            return PlayerResponse.InputOutOfRange;
-        }
-        // FIXME: Improve UX by allowing move when transforms are active - currently disabled as it's bugged out
         if (this.memory.shuffle || this.memory.alternate) {
             return PlayerResponse.FeatureConflict;
         }
-        const guild = await QuaverGuild.wrap(this.guild);
-        const moved = this.queue.tracks.splice(oldPosition - 1, 1)[0];
-        this.queue.tracks.splice(newPosition - 1, 0, moved);
+        const fromIndex = this.findQueuedTrackIndex(
+            oldPosition,
+            options?.expectedTrackId,
+            options?.expectedTrack,
+        );
+        const toIndex = newPosition - 1;
+        if (
+            fromIndex === -1 ||
+            toIndex < 0 ||
+            toIndex >= this.queue.tracks.length ||
+            fromIndex === toIndex
+        ) {
+            return PlayerResponse.InputOutOfRange;
+        }
+        const moved = this.queue.tracks.splice(fromIndex, 1)[0];
+        this.queue.tracks.splice(toIndex, 0, moved);
         this.logSessionEvent(
             'QUEUE_MOVE',
             actor,
             moved
-                ? `${getTrackMarkdownLocaleString(moved, showArtist)} \`${oldPosition} -> ${newPosition}\``
-                : `\`${oldPosition} -> ${newPosition}\``,
+                ? `${getTrackMarkdownLocaleString(moved, showArtist)} \`${fromIndex + 1} -> ${newPosition}\``
+                : `\`${fromIndex + 1} -> ${newPosition}\``,
         );
-        guild.sendWebUpdate('queueUpdate', this.decorateQueue());
+        if (!options?.suppressWebUpdate) {
+            guild.sendWebUpdate('queueUpdate', this.decorateQueue());
+        }
         return PlayerResponse.Success;
     }
 
@@ -778,21 +958,38 @@ export class QuaverPlayer<
      * @param position - The position of the track.
      * @param actor - The user who triggered the change.
      * @param showArtist - Whether to include the artist name in the session log.
+     * @param expectedTrackId - Optional authorized track ID to verify at mutation time.
+     * @param prewrappedGuild - Optional already-wrapped guild to avoid an extra async lookup before mutation.
      * @returns Whether the track was removed.
      */
     async removeQueuedTrack(
         position: number,
         actor?: { id: string; tag: string } | string | null,
         showArtist = false,
+        expectedTrackId?: string,
+        prewrappedGuild?: QuaverGuild<Initialized> & Guild,
     ): Promise<PlayerResponse> {
         if (this.queue.tracks.length === 0)
             return PlayerResponse.QueueInsufficientTracks;
-        if (position < 1 || position > this.queue.tracks.length)
+        if (!expectedTrackId && (position < 1 || position > this.queue.tracks.length))
             return PlayerResponse.InputOutOfRange;
-        const guild = await QuaverGuild.wrap(this.guild);
+        const guild = prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
         const transformsActive = this.memory.shuffle || this.memory.alternate;
         const visible = this.queue.tracks;
-        const removedSong = visible[position - 1];
+        let targetIndex: number;
+        if (expectedTrackId !== undefined) {
+            targetIndex = visible.findIndex(
+                (s): boolean => s.id === expectedTrackId,
+            );
+            if (targetIndex === -1) return PlayerResponse.InputOutOfRange;
+        } else {
+            if (visible.length === 0)
+                return PlayerResponse.QueueInsufficientTracks;
+            if (position < 1 || position > visible.length)
+                return PlayerResponse.InputOutOfRange;
+            targetIndex = position - 1;
+        }
+        const removedSong = visible[targetIndex];
         this.logSessionEvent(
             'QUEUE_REMOVE',
             actor,
@@ -800,7 +997,7 @@ export class QuaverPlayer<
                 ? getTrackMarkdownLocaleString(removedSong, showArtist)
                 : null,
         );
-        this.queue.remove(position - 1);
+        this.queue.remove(targetIndex);
         if (transformsActive && this.memory.originalQueue) {
             // Remove from canonical order
             const base = this.memory.originalQueue;
@@ -981,11 +1178,13 @@ export class QuaverPlayer<
      * Toggle alternating (smart queue).
      * @param enabled - Whether to enable alternating.
      * @param actor - The user who triggered the change.
+     * @param suppressWebUpdate - If true, skip emitting smartQueueFeatureUpdate (still emits queueUpdate).
      * @returns Whether alternating was enabled.
      */
     async setAlternate(
         enabled: boolean,
         actor?: { id: string; tag: string } | string | null,
+        suppressWebUpdate = false,
     ): Promise<PlayerResponse> {
         const guild = await QuaverGuild.wrap(this.guild);
         if (!settings.features.smartqueue.enabled) {
@@ -1023,7 +1222,9 @@ export class QuaverPlayer<
         } else {
             this.recomputeQueue();
         }
-        guild.sendWebUpdate('smartQueueFeatureUpdate', { enabled });
+        if (!suppressWebUpdate) {
+            guild.sendWebUpdate('smartQueueFeatureUpdate', { enabled });
+        }
         guild.sendWebUpdate('queueUpdate', this.decorateQueue());
         return PlayerResponse.Success;
     }
@@ -1097,26 +1298,83 @@ export class QuaverPlayer<
         return PlayerResponse.Success;
     }
 
+    private matchesCurrentTrack(
+        expectedCurrentTrackId?: string,
+        expectedCurrentTrack?: QuaverSong | null,
+    ): boolean {
+        if (expectedCurrentTrackId !== undefined) {
+            return this.queue.current?.id === expectedCurrentTrackId;
+        }
+        if (expectedCurrentTrack !== undefined) {
+            return this.queue.current === expectedCurrentTrack;
+        }
+        return true;
+    }
+
+    private rollbackSkipToReorder(
+        targetTrack: QuaverSong,
+        originalIndex: number,
+    ): void {
+        if (this.queue.tracks[0] !== targetTrack) return;
+        this.queue.tracks.splice(0, 1);
+        this.queue.tracks.splice(
+            Math.min(originalIndex, this.queue.tracks.length),
+            0,
+            targetTrack,
+        );
+    }
+
     /**
      * Skip to a specific position in the queue.
      * @param position - The position to skip to.
      * @param actor - The user who triggered the change.
      * @param showArtist - Whether to include the artist name in the session log.
+     * @param options - Optional expected current/target track identity and prewrapped guild.
      * @returns Whether the player was skipped to the position.
      */
     async skipToQueuedTrack(
         position: number,
         actor?: { id: string; tag: string } | string | null,
         showArtist = false,
+        options?: {
+            expectedCurrentTrackId?: string;
+            expectedCurrentTrack?: QuaverSong | null;
+            expectedTargetTrackId?: string;
+            expectedTargetTrack?: QuaverSong;
+            prewrappedGuild?: QuaverGuild<Initialized> & Guild;
+        },
     ): Promise<PlayerResponse> {
+        const guild =
+            options?.prewrappedGuild ?? (await QuaverGuild.wrap(this.guild));
+        // Validate all preconditions synchronously with no intervening await before mutating
         if (this.restartReady) return PlayerResponse.RestartInProgress;
         if (this.memory.isAdPlaying) return PlayerResponse.AdPlaying;
-        const targetTrack = this.queue.tracks[position - 1];
-        if (this.queue.tracks.length > 1) {
-            const moveResponse = await this.moveQueuedTrack(position, 1, actor, showArtist);
-            if (moveResponse !== PlayerResponse.Success) {
-                return moveResponse;
+        if (!this.queue.current || (!this.playing && !this.paused)) {
+            return PlayerResponse.PlayerIdle;
+        }
+        if (
+            !this.matchesCurrentTrack(
+                options?.expectedCurrentTrackId,
+                options?.expectedCurrentTrack,
+            )
+        ) {
+            return PlayerResponse.InsufficientPermissions;
+        }
+        const targetIndex = this.findQueuedTrackIndex(
+            position,
+            options?.expectedTargetTrackId,
+            options?.expectedTargetTrack,
+        );
+        if (targetIndex === -1) return PlayerResponse.InputOutOfRange;
+        const targetTrack = this.queue.tracks[targetIndex];
+        let reordered = false;
+        if (this.queue.tracks.length > 1 && targetIndex > 0) {
+            if (this.memory.shuffle || this.memory.alternate) {
+                return PlayerResponse.FeatureConflict;
             }
+            const [moved] = this.queue.tracks.splice(targetIndex, 1);
+            this.queue.tracks.unshift(moved);
+            reordered = true;
         }
         this.logSessionEvent(
             'SKIPTO',
@@ -1125,11 +1383,24 @@ export class QuaverPlayer<
                 ? getTrackMarkdownLocaleString(targetTrack, showArtist)
                 : null,
         );
-        const skipResponse = await this.skipCurrentTrack(actor, showArtist);
-        if (skipResponse !== PlayerResponse.Success) {
-            return skipResponse;
+        try {
+            const skipResponse = await this.skipCurrentTrack(actor, showArtist);
+            if (skipResponse !== PlayerResponse.Success) {
+                if (reordered) {
+                    this.rollbackSkipToReorder(targetTrack, targetIndex);
+                }
+                return skipResponse;
+            }
+            if (reordered) {
+                guild.sendWebUpdate('queueUpdate', this.decorateQueue());
+            }
+            return PlayerResponse.Success;
+        } catch (error) {
+            if (reordered) {
+                this.rollbackSkipToReorder(targetTrack, targetIndex);
+            }
+            throw error;
         }
-        return PlayerResponse.Success;
     }
 
     /**

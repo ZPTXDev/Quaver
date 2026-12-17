@@ -320,4 +320,62 @@ describe('LavalinkPlayer, LavalinkPlayerManager, and LavalinkNode', () => {
             BulkDestroyError,
         );
     });
+
+    it('syncs cached players on ws ready, invalidates dead sessions on 404 Session not found, and retries on rotated session', async () => {
+        const { LavalinkAPIError } = await import('../LavalinkRest');
+        const { node } = createNodeWithSession();
+        const oldApi = {
+            session: { id: 'sess-1' },
+            update: vi.fn(async () => {
+                throw new LavalinkAPIError(
+                    {
+                        timestamp: Date.now(),
+                        status: 404,
+                        error: 'Not Found',
+                        message: 'Session not found',
+                        path: '/v4/sessions/sess-1/players/guild-1',
+                    },
+                    404,
+                );
+            }),
+        };
+        const newApi = {
+            session: { id: 'sess-2' },
+            update: vi.fn(async () => makePlayerPayload()),
+        };
+        const session2 = {
+            id: 'sess-2',
+            player: vi.fn(() => newApi),
+            players: vi.fn(async () => []),
+            update: vi.fn(async () => ({ resuming: true, timeout: 60 })),
+        };
+        const player = node.players.create('guild-1');
+        player.api = oldApi as any;
+
+        node.ws.session = session2 as any;
+        node.ws.emit('ready', { took: 5, resumed: false });
+        expect(player.api).toBe(newApi);
+
+        player.api = oldApi as any;
+        await player.play('enc-retry');
+        expect(newApi.update).toHaveBeenCalledTimes(1);
+
+        const invalidateSpy = vi.spyOn(node.ws, 'invalidateSession');
+        node.rest.emit('request', {
+            type: 'fail',
+            finished: true,
+            error: {
+                timestamp: Date.now(),
+                status: 404,
+                error: 'Not Found',
+                message: 'Session not found',
+                path: '/v4/sessions/sess-2/players/guild-1',
+            },
+            prepared: { url: 'http://127.0.0.1:2333', init: {} },
+            response: new Response(null, { status: 404 }),
+            took: 5,
+        });
+        expect(invalidateSpy).toHaveBeenCalledWith('sess-2');
+        expect(node.ws.session).toBeNull();
+    });
 });

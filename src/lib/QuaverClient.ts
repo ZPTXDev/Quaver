@@ -11,6 +11,10 @@ import {
     InteractionHandler,
     type InteractionHandlerMapsFlat,
 } from './interactions';
+import type {
+    MultiInstanceService,
+    MultiInstanceWorker,
+} from './multiInstance';
 import { ConnectionHealthMonitor, QuaverNode, QuaverCluster, RegionAffinity } from './music';
 import { logger } from './logger';
 import type { UpdateHandler } from './UpdateHandler';
@@ -22,6 +26,8 @@ export class QuaverClient extends Client {
     interactionHandler: InteractionHandler;
     connectionHealth: ConnectionHealthMonitor;
     updateHandler?: UpdateHandler;
+    multiInstanceService?: MultiInstanceService;
+    multiInstanceWorker?: MultiInstanceWorker;
     private lastMediaUnstable: boolean = false;
 
     constructor(
@@ -197,11 +203,17 @@ export class QuaverClient extends Client {
             );
         }
         // inject interactionCreate event to interactionHandler
-        this.on('interactionCreate', (interaction): void =>
-            this.interactionHandler
-                .getEventHandler()
-                .execute.call(this.interactionHandler, interaction),
-        );
+        this.on('interactionCreate', (interaction): void => {
+            void Promise.resolve(
+                this.interactionHandler
+                    .getEventHandler()
+                    .execute.call(this.interactionHandler, interaction),
+            ).catch((error: unknown): void => {
+                if (error instanceof Error) {
+                    logger.error(`${error.message}\n${error.stack}`);
+                }
+            });
+        });
     }
 
     private setupHealthEventForwarding(): void {
@@ -290,6 +302,8 @@ export class QuaverClient extends Client {
     }
 
     async destroy(): Promise<void> {
+        this.multiInstanceService?.destroy();
+        this.multiInstanceWorker?.disconnect();
         this.connectionHealth.destroy();
         await super.destroy();
     }

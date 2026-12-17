@@ -13,6 +13,7 @@ export default new EventHandler()
             message: `[G ${guild.id}] Left guild ${guild.name}`,
             label: 'Discord',
         });
+        guild.client.multiInstanceWorker?.reportGuildChange(guild.id, false);
         const player = await guild.client.music.players.fetch(guild.id);
         const g = await QuaverGuild.wrap(guild);
         if (player) {

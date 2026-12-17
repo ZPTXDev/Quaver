@@ -1,5 +1,5 @@
 import type { LavalinkNode } from './LavalinkNode';
-import type { PlayerAPI } from './LavalinkRest';
+import { isSessionNotFoundError, type PlayerAPI } from './LavalinkRest';
 import { PlayerEffects } from './PlayerEffects';
 import { PlayerVoice } from './PlayerVoice';
 import { TypedEventEmitter } from './TypedEventEmitter';
@@ -39,6 +39,7 @@ export class LavalinkPlayer<
     lastUpdate?: number;
     private filterQueue: Promise<unknown> = Promise.resolve();
     private trackUpdateSeq = 0;
+    private recoveringSession = false;
 
     constructor(node: TNode, id: string) {
         const session = node.ws.session;
@@ -184,14 +185,64 @@ export class LavalinkPlayer<
         return Boolean(fetched);
     }
 
+    private syncSessionApi(): void {
+        const currentSession = this.node?.ws?.session;
+        if (
+            currentSession &&
+            this.api.session?.id &&
+            this.api.session.id !== currentSession.id
+        ) {
+            this.api = currentSession.player(this.id);
+        }
+    }
+
+    private async recoverFromSessionNotFound(
+        deadSessionId?: string,
+    ): Promise<boolean> {
+        if (this.recoveringSession || !deadSessionId) {
+            return false;
+        }
+        const currentSession = this.node?.ws?.session;
+        if (currentSession && currentSession.id !== deadSessionId) {
+            this.api = currentSession.player(this.id);
+            return true;
+        }
+        if (this.node?.onSessionNotFound) {
+            this.recoveringSession = true;
+            try {
+                return await this.node.onSessionNotFound(this, deadSessionId);
+            } finally {
+                this.recoveringSession = false;
+            }
+        }
+        this.node?.ws?.invalidateSession(deadSessionId);
+        return false;
+    }
+
     async update(
         body: RESTPatchAPIPlayerJSONBody,
         noReplace = false,
     ): Promise<this> {
-        const api = this.api;
+        this.syncSessionApi();
+        let api = this.api;
         const isTrackMutation = body.track !== undefined;
         const trackSeq = isTrackMutation ? ++this.trackUpdateSeq : undefined;
-        const updated = await api.update(body, noReplace);
+        let updated: LavalinkPlayerData;
+        try {
+            updated = await api.update(body, noReplace);
+        } catch (error) {
+            if (!isSessionNotFoundError(error)) {
+                throw error;
+            }
+            const recovered = await this.recoverFromSessionNotFound(
+                api.session?.id,
+            );
+            if (!recovered) {
+                throw error;
+            }
+            api = this.api;
+            updated = await api.update(body, noReplace);
+        }
         if (
             this.api === api &&
             (!isTrackMutation || this.trackUpdateSeq === trackSeq)

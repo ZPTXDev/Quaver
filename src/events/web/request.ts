@@ -1,7 +1,15 @@
 import { data } from '#src/lib/data';
-import { QuaverGuild, type WhitelistedFeatures, WhitelistStatus, } from '#src/lib/guild';
-import { type QuaverSong, settings, version } from '#src/lib/util';
-import type { APIGuild, Snowflake } from 'discord.js';
+import {
+    QuaverGuild,
+    type WhitelistedFeatures,
+    WhitelistStatus,
+} from '#src/lib/guild';
+import {
+    getLocalGuildPlaybackSummary,
+    serializeWebPlayerState,
+} from '#src/lib/multiInstance';
+import { settings, version } from '#src/lib/util';
+import type { APIGuild, APIUser, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
 import { WEB_DASHBOARD_CAPABILITIES } from './version';
 
@@ -9,11 +17,12 @@ export default {
     name: 'request',
     once: false,
     async execute(
-        socket: Socket & { guilds: APIGuild[] },
+        socket: Socket & { guilds: APIGuild[]; user?: APIUser },
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         callback: (cb: Record<string, any>) => void,
         guildId: Snowflake,
-        item: 'player' | 'settings',
+        item: 'player' | 'settings' | 'instances',
+        instanceId?: string,
     ): Promise<void> {
         const { client } = await import('#src/main');
         if (!socket.guilds) return callback({ status: 'error-auth' });
@@ -25,59 +34,59 @@ export default {
         }
         let response;
         switch (item) {
-            case 'player': {
-                const player = await client.music.players.fetch(guildId);
-                if (player?.queue.current) {
-                    const user = client.users.cache.get(
-                        player.queue.current.requesterId,
+            case 'instances': {
+                if (client.multiInstanceService) {
+                    response =
+                        await client.multiInstanceService.getGuildInstances(
+                            guildId,
+                            socket.user?.id,
+                        );
+                } else {
+                    const summary = getLocalGuildPlaybackSummary(
+                        client,
+                        guildId,
                     );
-                    player.queue.current.requesterTag = user?.tag;
-                    player.queue.current.requesterAvatar = user?.avatar;
+                    response = {
+                        instances: [
+                            {
+                                instanceId: 'main',
+                                botUserId: client.user?.id ?? null,
+                                botTag: client.user?.tag ?? 'Quaver',
+                                role: 'main',
+                                ...summary,
+                            },
+                        ],
+                        recommendedInstanceId: 'main',
+                    };
                 }
-                response = player
-                    ? {
-                          queue: player.queue.tracks.map(
-                              (track: QuaverSong): QuaverSong => {
-                                  const user = client.users.cache.get(
-                                      track.requesterId,
-                                  );
-                                  track.requesterTag = user?.tag;
-                                  track.requesterAvatar = user?.avatar;
-                                  return track;
-                              },
-                          ),
-                          volume: player.volume,
-                          loop: player.queue.loop.type,
-                          shuffle: player.memory.shuffle,
-                          filters: {
-                              bassboost: player.memory.bassboost,
-                              nightcore: player.memory.nightcore,
-                          },
-                          paused: player.paused,
-                          playing: {
-                              track: player.queue.current,
-                              elapsed: player.position ?? 0,
-                              duration: player.queue.current
-                                  ? player.queue.current.info.length
-                                  : 0,
-                              skip: player.memory.skip,
-                              nothingPlaying:
-                                  !player.queue.current ||
-                                  (!player.playing && !player.paused),
-                          },
-                          timeout: player.timeout.standard
-                              ? player.timeout.end
-                              : false,
-                          pauseTimeout: player.timeout.pause
-                              ? player.timeout.end
-                              : false,
-                          textChannel: player.queue.channel?.name,
-                          channel:
-                              client.guilds.cache.get(guildId).members.me.voice
-                                  .channel?.name,
-                          sessionLogs: player.sessionLogs,
-                      }
-                    : null;
+                break;
+            }
+            case 'player': {
+                const mainId =
+                    client.multiInstanceService?.getMainInstanceId() ?? 'main';
+                if (
+                    instanceId &&
+                    instanceId !== mainId &&
+                    client.multiInstanceService
+                ) {
+                    const remote =
+                        await client.multiInstanceService.requestSecondaryPlayer(
+                            instanceId,
+                            guildId,
+                        );
+                    if (!remote.ok) {
+                        return callback({ status: 'error-generic' });
+                    }
+                    response = remote.player;
+                } else {
+                    const player = await client.music.players.fetch(guildId);
+                    response = serializeWebPlayerState(
+                        client,
+                        guildId,
+                        player,
+                        mainId,
+                    );
+                }
                 break;
             }
             case 'settings': {

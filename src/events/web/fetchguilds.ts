@@ -1,12 +1,17 @@
+import type { QuaverClient } from '#src/lib';
 import {
     QuaverGuild,
     type WhitelistedFeatures,
     WhitelistStatus,
 } from '#src/lib/guild';
+import {
+    getLocalGuildPlaybackSummary,
+    type WebGuildInstanceSummary,
+} from '#src/lib/multiInstance';
 import { type JSONResponse, settings, version } from '#src/lib/util';
 import { getJSONResponse } from '@zptxdev/zptx-lib';
 import CryptoJS from 'crypto-js';
-import type { APIGuild } from 'discord.js';
+import type { APIGuild, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
 import { request } from 'undici';
 
@@ -15,7 +20,61 @@ type WebGuild = APIGuild & {
     idle?: boolean;
     track?: string;
     premium?: boolean;
+    instances?: WebGuildInstanceSummary[];
 };
+
+async function populateGuildStates(
+    client: QuaverClient,
+    guilds: WebGuild[],
+): Promise<WebGuild[]> {
+    const inGuildIds: Snowflake[] = [];
+    for (const guild of guilds) {
+        guild.botInGuild = client.guilds.cache.has(guild.id);
+        if (guild.botInGuild) {
+            inGuildIds.push(guild.id);
+        } else {
+            guild.idle = true;
+            guild.track = '';
+            guild.instances = undefined;
+        }
+    }
+
+    if (client.multiInstanceService && inGuildIds.length > 0) {
+        const summaries =
+            await client.multiInstanceService.getMultiGuildSummaries(inGuildIds);
+        for (const guild of guilds) {
+            if (!guild.botInGuild) continue;
+            if (!client.guilds.cache.has(guild.id)) {
+                guild.botInGuild = false;
+                guild.idle = true;
+                guild.track = '';
+                guild.instances = undefined;
+                continue;
+            }
+            const instances = summaries.get(guild.id) ?? [];
+            const active = instances.find(
+                (inst): boolean => !inst.idle && !inst.unavailable,
+            );
+            if (active) {
+                guild.idle = false;
+                guild.track = active.track;
+            } else {
+                guild.idle = true;
+                guild.track = '';
+            }
+            guild.instances = instances;
+        }
+        return guilds;
+    }
+
+    for (const guild of guilds) {
+        if (!guild.botInGuild) continue;
+        const summary = getLocalGuildPlaybackSummary(client, guild.id);
+        guild.idle = summary.idle;
+        guild.track = summary.track;
+    }
+    return guilds;
+}
 
 export default {
     name: 'fetchguilds',
@@ -28,24 +87,10 @@ export default {
     ): Promise<void> {
         const { client } = await import('#src/main');
         if (socket.guilds) {
+            const guilds = await populateGuildStates(client, socket.guilds);
             return callback({
                 status: 'success',
-                guilds: socket.guilds.map((guild): WebGuild => {
-                    guild.botInGuild = !!client.guilds.cache.get(guild.id);
-                    const player =
-                        guild.botInGuild &&
-                        client.music.players.cache.get(guild.id);
-                    guild.idle =
-                        guild.botInGuild && player
-                            ? !player.queue.current ||
-                              (!player.playing && !player.paused)
-                            : true;
-                    guild.track =
-                        guild.botInGuild && !guild.idle
-                            ? player.queue.current.info.title
-                            : '';
-                    return guild;
-                }),
+                guilds,
                 version: version.version,
             });
         }
@@ -66,27 +111,19 @@ export default {
             WebGuild[]
         >;
         if (response.message) return callback({ status: 'error-auth' });
-        const webGuilds = response.map((guild): WebGuild => {
-            guild.botInGuild = !!client.guilds.cache.get(guild.id);
-            const player =
-                guild.botInGuild && client.music.players.cache.get(guild.id);
-            guild.idle =
-                guild.botInGuild && player
-                    ? !player.queue.current ||
-                      (!player.playing && !player.paused)
-                    : true;
-            guild.track =
-                guild.botInGuild && !guild.idle
-                    ? player.queue.current.info.title
-                    : '';
-            return guild;
-        });
+        const webGuilds = await populateGuildStates(client, response);
         if (settings.premiumEnabled) {
             for (const webGuild of webGuilds) {
                 if (!webGuild.botInGuild) continue;
-                const guild = await QuaverGuild.wrap(
-                    client.guilds.cache.get(webGuild.id),
-                );
+                const cachedGuild = client.guilds.cache.get(webGuild.id);
+                if (!cachedGuild) {
+                    webGuild.botInGuild = false;
+                    webGuild.idle = true;
+                    webGuild.track = '';
+                    webGuild.instances = undefined;
+                    continue;
+                }
+                const guild = await QuaverGuild.wrap(cachedGuild);
                 for (const feature of [
                     'autolyrics',
                     'autoplay',

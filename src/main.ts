@@ -21,6 +21,12 @@ import type { InteractionHandlerMapsFlat } from './lib/interactions';
 import { setLocales } from './lib/locales';
 import { logger } from './lib/logger';
 import {
+    asDataHandler,
+    MultiInstanceService,
+    MultiInstanceWorker,
+    RemoteDataHandler,
+} from './lib/multiInstance';
+import {
     QuaverCluster,
     type QuaverNode,
     type QuaverNodeEvents,
@@ -50,20 +56,32 @@ await loadVersion();
 startup.startTime = Date.now();
 logger.info(`Starting ${colors.magenta(`Quaver ${version.version}`)}...`);
 
+const isMultiInstanceSecondary = Boolean(
+    settings.multiInstance?.enabled &&
+        settings.multiInstance.role === 'secondary',
+);
+const isMultiInstanceMain = Boolean(
+    settings.multiInstance?.enabled && settings.multiInstance.role === 'main',
+);
+const enableWebServer =
+    settings.features.web.enabled && !isMultiInstanceSecondary;
+
 const spinner = yoctoSpinner();
 
-spinner.start(`Setting up ${colors.cyan('data handler')}`);
-data.guild = new DataHandler({
-    cache: settings.database
-        ? `${settings.database.protocol}://${resolve(
-            __dirname,
-            '..',
-            settings.database.path,
-        )}`
-        : `sqlite://${resolve(__dirname, '..', 'database.sqlite')}`,
-    namespace: 'guild',
-});
-spinner.success();
+if (!isMultiInstanceSecondary) {
+    spinner.start(`Setting up ${colors.cyan('data handler')}`);
+    data.guild = new DataHandler({
+        cache: settings.database
+            ? `${settings.database.protocol}://${resolve(
+                  __dirname,
+                  '..',
+                  settings.database.path,
+              )}`
+            : `sqlite://${resolve(__dirname, '..', 'database.sqlite')}`,
+        namespace: 'guild',
+    });
+    spinner.success();
+}
 
 spinner.start(`Setting up ${colors.cyan('cache')}`);
 data.cache = createCache({
@@ -168,7 +186,7 @@ const withWhitelistLock = async <T>(guildId: string, feature: string, fn: () => 
 };
 
 let app: Express, server;
-if (settings.features.web.enabled) {
+if (enableWebServer) {
     logger.info(
         `Web integration is ${colors.green('enabled')}. For more information, visit ${colors.underline(colors.cyan('https://github.com/ZPTXDev/Quaver-Web'))}.`,
     );
@@ -665,10 +683,10 @@ if (settings.features.web.enabled) {
     spinner.success();
 }
 
-if (settings.features.web.enabled) {
+if (enableWebServer) {
     spinner.start(`Setting up ${colors.cyan('websocket server')}`);
 }
-const io = settings.features.web.enabled
+const io = enableWebServer
     ? new Server(server, {
         cors: { origin: settings.features.web.allowedOrigins },
     })
@@ -727,10 +745,31 @@ export const client = new QuaverClient(io, {
 });
 spinner.success();
 
-data.guild.instance.on('error', async (err: Error): Promise<void> => {
-    logger.error({ message: 'Failed to connect to database.', label: 'Keyv' });
-    await updateHandler.restart('immediate', 'keyv', err);
-});
+if (isMultiInstanceMain && io) {
+    spinner.start(`Setting up ${colors.cyan('multi-instance service')}`);
+    client.multiInstanceService = new MultiInstanceService(io, client);
+    spinner.success();
+}
+
+if (isMultiInstanceSecondary) {
+    spinner.start(`Setting up ${colors.cyan('multi-instance worker')}`);
+    const worker = new MultiInstanceWorker(client);
+    client.multiInstanceWorker = worker;
+    data.guild = asDataHandler(
+        new RemoteDataHandler((req): ReturnType<typeof worker.sendDataProxyRequest> =>
+            worker.sendDataProxyRequest(req),
+        ),
+    );
+    spinner.success();
+} else {
+    data.guild.instance.on('error', async (err: Error): Promise<void> => {
+        logger.error({
+            message: 'Failed to connect to database.',
+            label: 'Keyv',
+        });
+        await updateHandler.restart('immediate', 'keyv', err);
+    });
+}
 
 spinner.start(`Connecting to ${colors.cyan('Lavalink server')}`);
 client.connectToMusicNode();
@@ -1163,7 +1202,7 @@ for await (const file of musicEventFiles) {
 }
 spinner.success();
 
-if (settings.features.web.enabled) {
+if (settings.features.web.enabled || isMultiInstanceSecondary) {
     setInterval((): boolean => client.emit('timer'), 500);
 }
 

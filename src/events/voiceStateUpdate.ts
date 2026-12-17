@@ -348,6 +348,27 @@ async function handleUserVoiceStateUpdate(
     }
 }
 
+function hasSameChannelVoiceStateUpdates(
+    oldState: VoiceState,
+    newState: VoiceState,
+): boolean {
+    if (oldState.channelId !== newState.channelId) return false;
+    const hasEnforcedStateUpdates =
+        oldState.serverMute !== newState.serverMute ||
+        oldState.serverDeaf !== newState.serverDeaf;
+    const hasVoluntaryStateUpdates =
+        oldState.streaming !== newState.streaming ||
+        oldState.selfMute !== newState.selfMute ||
+        oldState.selfDeaf !== newState.selfDeaf ||
+        oldState.selfVideo !== newState.selfVideo;
+    // To prevent Quaver from remaining suppressed when suppression is attempted mid-track, exclude suppress state update check from enforced
+    return (
+        oldState.suppress !== newState.suppress ||
+        hasEnforcedStateUpdates ||
+        hasVoluntaryStateUpdates
+    );
+}
+
 export default new EventHandler()
     .setEvent('voiceStateUpdate')
     .setExecute(async function (oldState, newState): Promise<void> {
@@ -361,22 +382,16 @@ export default new EventHandler()
         }
         const oldChannelId = oldState.channelId;
         const newChannelId = newState.channelId;
-        const isSameChannel = oldChannelId === newChannelId;
-        const isNewSuppress = newState.suppress;
-        const hasEnforcedStateUpdates =
-            oldState.serverMute !== newState.serverMute ||
-            oldState.serverDeaf !== newState.serverDeaf;
-        const hasVoluntaryStateUpdates =
-            oldState.streaming !== newState.streaming ||
-            oldState.selfMute !== newState.selfMute ||
-            oldState.selfDeaf !== newState.selfDeaf ||
-            oldState.selfVideo !== newState.selfVideo;
-        // To prevent Quaver from remaining suppressed when suppression is attempted mid-track, exclude suppress state update check from enforced
-        const hasSameChannelStateUpdates =
-            isSameChannel &&
-            (oldState.suppress !== isNewSuppress ||
-                hasEnforcedStateUpdates ||
-                hasVoluntaryStateUpdates);
+        if (isOldQuaverStateUpdate && oldChannelId !== newChannelId) {
+            oldClient.multiInstanceWorker?.reportVoiceState(
+                oldState.guild.id,
+                newChannelId,
+            );
+        }
+        const hasSameChannelStateUpdates = hasSameChannelVoiceStateUpdates(
+            oldState,
+            newState,
+        );
         const guild = await QuaverGuild.wrap(oldState.guild);
         const player = await oldClient.music.players.fetch(guild.id);
         // To prevent further operations on an uninitialized player session / player handler, do not operate

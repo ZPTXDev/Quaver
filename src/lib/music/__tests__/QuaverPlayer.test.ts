@@ -516,10 +516,42 @@ describe('QuaverPlayer', () => {
         const nonAdJson = player.toJSON();
         expect(nonAdJson.queue.current).not.toBeNull();
 
+        player.queue.tracks = [makeTrack('keep-1'), makeTrack('target-2')];
+        expect(
+            await player.removeQueuedTrack(1, 'user-1', false, 'gone-track'),
+        ).toBe(PlayerResponse.InputOutOfRange);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual([
+            'keep-1',
+            'target-2',
+        ]);
+        expect(
+            await player.removeQueuedTrack(1, 'user-1', false, 'target-2'),
+        ).toBe(PlayerResponse.Success);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual(['keep-1']);
+
         player.playing = false;
         player.paused = false;
         player.queue.current = null;
         expect(await player.skipCurrentTrack()).toBe(PlayerResponse.PlayerIdle);
         expect(destroyPlayerMock).not.toHaveBeenCalled();
+    });
+
+    it('scopes stay disconnect guard to the configured stay channel', async () => {
+        const { player, destroyPlayerMock } = createGuildAndPlayer();
+        player.voice.channelId = 'vc-1';
+        expect(await player.setStay(true, 'user-1')).toBe(
+            PlayerResponse.Success,
+        );
+
+        expect(await player.disconnect('vc-1', 'user-1')).toBe(
+            PlayerResponse.FeatureConflict,
+        );
+        expect(destroyPlayerMock).not.toHaveBeenCalled();
+
+        player.voice.channelId = 'vc-2';
+        expect(await player.disconnect('vc-2', 'user-1')).toBe(
+            PlayerResponse.Success,
+        );
+        expect(destroyPlayerMock).toHaveBeenCalledWith('g-1');
     });
 });

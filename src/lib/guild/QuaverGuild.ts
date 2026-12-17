@@ -2,10 +2,17 @@ import { Response } from '#src/events/web/update';
 import type { QuaverClient, ReplyHandler } from '#src/lib';
 import { MessageOptionsBuilderType } from '#src/lib/ReplyHandler';
 import { getLocaleString, type LocaleKey } from '#src/lib/locales';
+import {
+    getGuildWebRoom,
+    getPlayerWebRoom,
+    isGuildWideWebEvent,
+    isSummaryChangingWebEvent,
+} from '#src/lib/multiInstance/webHelpers';
 import type { QuaverNode, QuaverPlayer } from '#src/lib/music';
 import { LavalinkWSClientState } from '#src/lib/music/lavalink';
 import type { QuaverChannels } from '#src/lib/util';
 import { Check, getFailedChecks, settings } from '#src/lib/util';
+import { waitForGuildRestoreCleanup } from '#src/events/music/ready';
 import type { Guild, GuildTextBasedChannel, Snowflake } from 'discord.js';
 import { ChannelType, GuildMember, PermissionsBitField } from 'discord.js';
 import { GuildBuilders } from './GuildBuilders';
@@ -16,6 +23,7 @@ type PlayerCreationData = {
     textChannel: QuaverChannels;
     voiceChannelId: Snowflake;
     replyHandler?: ReplyHandler;
+    interactionId?: Snowflake;
 };
 
 type PlayerCompatibilityData = {
@@ -51,8 +59,24 @@ export class QuaverGuild<S extends Uninitialized | Initialized> {
     }
 
     sendWebUpdate(event: string, ...args: unknown[]): void {
+        if (this.client.multiInstanceWorker) {
+            this.client.multiInstanceWorker.forwardWebUpdate(
+                this.guild.id,
+                event,
+                args,
+            );
+            return;
+        }
         if (!settings.features.web.enabled) return;
-        this.client.io.to(`guild:${this.guild.id}`).emit(event, ...args);
+        const mi = this.client.multiInstanceService;
+        const room =
+            mi && !isGuildWideWebEvent(event)
+                ? getPlayerWebRoom(this.guild.id, mi.getMainInstanceId())
+                : getGuildWebRoom(this.guild.id);
+        this.client.io.to(room).emit(event, ...args);
+        if (mi && isSummaryChangingWebEvent(event)) {
+            mi.scheduleInstancesBroadcast(this.guild.id);
+        }
     }
 
     async checkPlayerCompatibility(
@@ -147,14 +171,69 @@ export class QuaverGuild<S extends Uninitialized | Initialized> {
     async getPlayer(
         options?: PlayerCreationData,
     ): Promise<QuaverPlayer<QuaverNode> | undefined> {
+        await waitForGuildRestoreCleanup(this.guild.id);
         let player = await this.client.music.players.fetch(this.guild.id);
+        if (
+            options?.voiceChannelId &&
+            player?.voice.channelId &&
+            player.voice.channelId !== options.voiceChannelId
+        ) {
+            await options.replyHandler?.reply(
+                this.locale('CHECK.NOT_IN_SESSION_VOICE'),
+                { type: MessageOptionsBuilderType.Error },
+            );
+            return undefined;
+        }
         if (
             player?.voice.connected ||
             !options?.textChannel ||
             !options?.voiceChannelId
-        )
+        ) {
             return player;
-        player = this.client.music.players.create(this.guild, options.voiceChannelId);
+        }
+        if (options.interactionId) {
+            let allowed = true;
+            if (this.client.multiInstanceWorker) {
+                allowed =
+                    await this.client.multiInstanceWorker.confirmInteractionAllocation(
+                        this.guild.id,
+                        options.interactionId,
+                        options.voiceChannelId,
+                    );
+            } else if (this.client.multiInstanceService) {
+                allowed =
+                    this.client.multiInstanceService.confirmLocalInteractionAllocation(
+                        this.guild.id,
+                        options.interactionId,
+                        options.voiceChannelId,
+                    );
+            }
+            if (!allowed) {
+                await options.replyHandler?.reply(
+                    this.locale('DISCORD.GENERIC_ERROR'),
+                    { type: MessageOptionsBuilderType.Error },
+                );
+                return undefined;
+            }
+            player = await this.client.music.players.fetch(this.guild.id);
+            if (
+                player?.voice.channelId &&
+                player.voice.channelId !== options.voiceChannelId
+            ) {
+                await options.replyHandler?.reply(
+                    this.locale('CHECK.NOT_IN_SESSION_VOICE'),
+                    { type: MessageOptionsBuilderType.Error },
+                );
+                return undefined;
+            }
+            if (player?.voice.connected) {
+                return player;
+            }
+        }
+        player = this.client.music.players.create(
+            this.guild,
+            options.voiceChannelId,
+        );
         player.queue.channel = options.textChannel;
         player.voice.connect(options.voiceChannelId, {
             deafened: true,

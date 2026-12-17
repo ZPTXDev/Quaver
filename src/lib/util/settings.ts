@@ -1,6 +1,7 @@
 import { type Settings, SettingsSchema } from '#src/schemas';
 import { getAbsoluteFileURL } from '@zptxdev/zptx-lib';
 import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 
 interface TreeifiedError {
@@ -9,12 +10,9 @@ interface TreeifiedError {
     items?: Array<TreeifiedError | undefined>;
 }
 
-const path = getAbsoluteFileURL(import.meta.url, [
-    '..',
-    '..',
-    '..',
-    'settings.json',
-]);
+const path = process.env.QUAVER_SETTINGS_PATH
+    ? resolve(process.env.QUAVER_SETTINGS_PATH)
+    : getAbsoluteFileURL(import.meta.url, ['..', '..', '..', 'settings.json']);
 
 if (!existsSync(path)) {
     console.error(`\nConfiguration Error\n${'-'.repeat(19)}`);

@@ -250,4 +250,163 @@ describe('SettingsSchema', () => {
         rawExample.features.web.apiSecret = 'y'.repeat(32);
         expect(SettingsSchema.safeParse(rawExample).success).toBe(true);
     });
+
+    it('validates multiInstance main, secondary, secret, and web integration constraints', () => {
+        const mainValid = createValidSettingsInput();
+        mainValid.features.web.enabled = true;
+        mainValid.multiInstance = {
+            enabled: true,
+            role: 'main',
+            id: 'main',
+            secret: 's'.repeat(32),
+            namespace: '/multi-instance',
+        };
+        expect(SettingsSchema.safeParse(mainValid).success).toBe(true);
+
+        const mainNoWeb = createValidSettingsInput();
+        mainNoWeb.features.web.enabled = false;
+        mainNoWeb.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 's'.repeat(32),
+        };
+        expect(SettingsSchema.safeParse(mainNoWeb).success).toBe(false);
+
+        const secValid = createValidSettingsInput();
+        secValid.features.web.enabled = false;
+        secValid.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(secValid).success).toBe(true);
+
+        const secNoUrl = createValidSettingsInput();
+        secNoUrl.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+        };
+        expect(SettingsSchema.safeParse(secNoUrl).success).toBe(false);
+
+        const placeholderSecret = createValidSettingsInput();
+        placeholderSecret.features.web.enabled = true;
+        placeholderSecret.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 'Type a secure random string here',
+        };
+        expect(SettingsSchema.safeParse(placeholderSecret).success).toBe(false);
+
+        const shortSecret = createValidSettingsInput();
+        shortSecret.features.web.enabled = true;
+        shortSecret.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 'too-short',
+        };
+        expect(SettingsSchema.safeParse(shortSecret).success).toBe(false);
+
+        const badNamespace = createValidSettingsInput();
+        badNamespace.features.web.enabled = true;
+        badNamespace.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 's'.repeat(32),
+            namespace: 'no-leading-slash',
+        };
+        expect(SettingsSchema.safeParse(badNamespace).success).toBe(false);
+
+        const rootNamespace = createValidSettingsInput();
+        rootNamespace.features.web.enabled = true;
+        rootNamespace.multiInstance = {
+            enabled: true,
+            role: 'main',
+            secret: 's'.repeat(32),
+            namespace: '/',
+        };
+        expect(SettingsSchema.safeParse(rootNamespace).success).toBe(false);
+
+        const secMissingId = createValidSettingsInput();
+        secMissingId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(secMissingId).success).toBe(false);
+
+        const secMainId = createValidSettingsInput();
+        secMainId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'main',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(secMainId).success).toBe(false);
+
+        const unsafeId = createValidSettingsInput();
+        unsafeId.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'a.b',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://localhost:3000',
+        };
+        expect(SettingsSchema.safeParse(unsafeId).success).toBe(false);
+
+        const remoteHttpUrl = createValidSettingsInput();
+        remoteHttpUrl.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://coordinator.example.com:3000',
+        };
+        expect(SettingsSchema.safeParse(remoteHttpUrl).success).toBe(false);
+
+        const remoteHttpsUrl = createValidSettingsInput();
+        remoteHttpsUrl.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com:3000',
+        };
+        expect(SettingsSchema.safeParse(remoteHttpsUrl).success).toBe(true);
+
+        const loopbackIpv4 = createValidSettingsInput();
+        loopbackIpv4.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'http://127.0.0.1:3000',
+        };
+        expect(SettingsSchema.safeParse(loopbackIpv4).success).toBe(true);
+
+        const trailingSlashHttps = createValidSettingsInput();
+        trailingSlashHttps.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com:3000/',
+        };
+        expect(SettingsSchema.safeParse(trailingSlashHttps).success).toBe(true);
+
+        const pathPrefixedHttps = createValidSettingsInput();
+        pathPrefixedHttps.multiInstance = {
+            enabled: true,
+            role: 'secondary',
+            id: 'instance-2',
+            secret: 's'.repeat(32),
+            mainUrl: 'https://coordinator.example.com/prefix',
+        };
+        expect(SettingsSchema.safeParse(pathPrefixedHttps).success).toBe(false);
+    });
 });

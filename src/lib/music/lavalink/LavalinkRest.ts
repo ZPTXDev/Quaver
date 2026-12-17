@@ -83,6 +83,13 @@ export function isNotFoundError(value: unknown): boolean {
     return isLavalinkHTTPError(value) && value.status === 404;
 }
 
+export function isSessionNotFoundError(value: unknown): boolean {
+    if (!isLavalinkAPIError(value) || value.status !== 404) {
+        return false;
+    }
+    return value.data.message.toLowerCase().includes('session not found');
+}
+
 function isLavalinkErrorResponse(
     value: unknown,
 ): value is LavalinkErrorResponse {

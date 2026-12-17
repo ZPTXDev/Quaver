@@ -1,6 +1,6 @@
 {
   "name": "quaver",
-  "version": "8.0.0-next.149",
+  "version": "8.0.0-next.151",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
@@ -22,6 +22,7 @@
     "pinyin-pro": "^3.29.5",
     "semver": "^7.8.6",
     "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.1",
     "sqlite3": "^6.0.1",
     "undici": "^8.14.1",
     "wanakana": "^5.3.1",
