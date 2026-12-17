@@ -1,3 +1,4 @@
+import { data } from '#src/lib/data';
 import { QuaverGuild, WhitelistStatus } from '#src/lib/guild';
 import { PlayerResponse } from '#src/lib/music';
 import {
@@ -42,6 +43,7 @@ export default {
             ![
                 UpdateItemType.StayFeature,
                 UpdateItemType.AutoLyricsFeature,
+                UpdateItemType.AutoPlayFeature,
                 UpdateItemType.SmartQueueFeature,
                 UpdateItemType.Add,
             ].includes(item.type) &&
@@ -431,6 +433,187 @@ export default {
                 });
                 break;
             }
+            case UpdateItemType.SkipTo: {
+                const player = await client.music.players.fetch(guild.id);
+                if (!player) {
+                    return callback({ status: Response.InactiveSessionError });
+                }
+                if (
+                    typeof item.value !== 'number' ||
+                    !Number.isInteger(item.value) ||
+                    item.value < 0 ||
+                    item.value >= player.queue.tracks.length
+                ) {
+                    return callback({ status: Response.GenericError });
+                }
+                const member = (await guild.members.fetch(
+                    socket.user.id,
+                )) as GuildMember;
+                const requesterStatus = await getRequesterStatus(
+                    player.queue.current,
+                    member,
+                    player.queue.channel,
+                );
+                if (requesterStatus === RequesterStatus.NotRequester) {
+                    return callback({ status: Response.AuthenticationError });
+                }
+                const showArtist =
+                    (await guild.settings.get<boolean>('showartist')) ?? true;
+                const response = await player.skipToQueuedTrack(
+                    item.value + 1,
+                    actor,
+                    showArtist,
+                );
+                if (response === PlayerResponse.AdPlaying) {
+                    return callback({ status: Response.AdPlayingError });
+                }
+                if (response === PlayerResponse.FeatureConflict) {
+                    return callback({ status: Response.FeatureConflictError });
+                }
+                if (response !== PlayerResponse.Success) {
+                    return callback({ status: Response.GenericError });
+                }
+                break;
+            }
+            case UpdateItemType.Move: {
+                const player = await client.music.players.fetch(guild.id);
+                if (!player) {
+                    return callback({ status: Response.InactiveSessionError });
+                }
+                const from = item.value?.from;
+                const to = item.value?.to;
+                if (
+                    typeof from !== 'number' ||
+                    typeof to !== 'number' ||
+                    !Number.isInteger(from) ||
+                    !Number.isInteger(to) ||
+                    from < 0 ||
+                    to < 0 ||
+                    from >= player.queue.tracks.length ||
+                    to >= player.queue.tracks.length ||
+                    from === to
+                ) {
+                    return callback({ status: Response.GenericError });
+                }
+                const track = player.queue.tracks[from];
+                if (!track) {
+                    return callback({ status: Response.GenericError });
+                }
+                const member = (await guild.members.fetch(
+                    socket.user.id,
+                )) as GuildMember;
+                const requesterStatus = await getRequesterStatus(
+                    track,
+                    member,
+                    player.queue.channel,
+                );
+                if (requesterStatus === RequesterStatus.NotRequester) {
+                    return callback({ status: Response.AuthenticationError });
+                }
+                const showArtist =
+                    (await guild.settings.get<boolean>('showartist')) ?? true;
+                const response = await player.moveQueuedTrack(
+                    from + 1,
+                    to + 1,
+                    actor,
+                    showArtist,
+                );
+                if (response === PlayerResponse.FeatureConflict) {
+                    return callback({ status: Response.FeatureConflictError });
+                }
+                if (response !== PlayerResponse.Success) {
+                    return callback({ status: Response.GenericError });
+                }
+                break;
+            }
+            case UpdateItemType.Clear: {
+                const player = await client.music.players.fetch(guild.id);
+                if (!player) {
+                    return callback({ status: Response.InactiveSessionError });
+                }
+                if (player.queue.tracks.length === 0) {
+                    return callback({ status: Response.GenericError });
+                }
+                const member = (await guild.members.fetch(
+                    socket.user.id,
+                )) as GuildMember;
+                if (item.value === 'mine') {
+                    const userTracks = player.queue.tracks.filter(
+                        (track): boolean => track.requesterId === socket.user.id,
+                    );
+                    if (userTracks.length === 0) {
+                        return callback({ status: Response.GenericError });
+                    }
+                    player.queue.tracks = player.queue.tracks.filter(
+                        (track): boolean => track.requesterId !== socket.user.id,
+                    );
+                    player.logSessionEvent('QUEUE_CLEAR_MINE', actor);
+                    if (player.memory.originalQueue) {
+                        player.memory.originalQueue =
+                            player.memory.originalQueue.filter(
+                                (track): boolean =>
+                                    track.requesterId !== socket.user.id,
+                            );
+                    }
+                    guild.sendWebUpdate('queueUpdate', player.decorateQueue());
+                    break;
+                }
+                const hasManageGuild = member?.permissions.has(
+                    PermissionsBitField.Flags.ManageGuild,
+                );
+                const ownsAllTracks = player.queue.tracks.every(
+                    (track): boolean => track.requesterId === socket.user.id,
+                );
+                if (!hasManageGuild && !ownsAllTracks) {
+                    return callback({ status: Response.AuthenticationError });
+                }
+                const response = await player.clearQueue(actor);
+                if (response !== PlayerResponse.Success) {
+                    return callback({ status: Response.GenericError });
+                }
+                break;
+            }
+            case UpdateItemType.Disconnect: {
+                const player = await client.music.players.fetch(guild.id);
+                if (!player) {
+                    return callback({ status: Response.InactiveSessionError });
+                }
+                const member = (await guild.members.fetch(
+                    socket.user.id,
+                )) as GuildMember;
+                const hasManageGuild = member?.permissions.has(
+                    PermissionsBitField.Flags.ManageGuild,
+                );
+                const nonBotMembers =
+                    member?.voice?.channel?.members?.filter(
+                        (m): boolean => !m.user.bot,
+                    ).size ?? 0;
+                if (!hasManageGuild && nonBotMembers > 1) {
+                    return callback({ status: Response.AuthenticationError });
+                }
+                const response = await player.disconnect(
+                    member?.voice?.channelId ?? undefined,
+                    actor,
+                );
+                if (response === PlayerResponse.FeatureConflict) {
+                    return callback({ status: Response.FeatureConflictError });
+                }
+                if (response !== PlayerResponse.Success) {
+                    return callback({ status: Response.GenericError });
+                }
+                if (
+                    player.memory.isAdPlaying &&
+                    player.memory.preAdPlaytimeMs !== undefined
+                ) {
+                    player.memory.adPlaytimeMs = player.memory.preAdPlaytimeMs;
+                    await data.guild.set(
+                        guild.id,
+                        'ads.playtimeMs',
+                        player.memory.preAdPlaytimeMs,
+                    );
+                }
+                break;
+            }
         }
         return callback({ status: Response.Success });
     },
@@ -449,6 +632,10 @@ export enum UpdateItemType {
     Seek = 'seek',
     Remove = 'remove',
     Shuffle = 'shuffle',
+    SkipTo = 'skipto',
+    Move = 'move',
+    Clear = 'clear',
+    Disconnect = 'disconnect',
     AutoLyricsFeature = 'autoLyricsFeature',
     AutoPlayFeature = 'autoPlayFeature',
     SmartQueueFeature = 'smartQueueFeature',
@@ -463,6 +650,7 @@ export enum Response {
     InactiveSessionError = 'error-inactive-session',
     FeatureDisabledError = 'error-feature-disabled',
     FeatureNotWhitelistedError = 'error-feature-not-whitelisted',
+    FeatureConflictError = 'error-feature-conflict',
     BotPermissionError = 'error-bot-permission',
     BotTimedOutError = 'error-bot-timed-out',
     NoResultsError = 'error-no-results',

@@ -70,7 +70,7 @@ export default {
                           pauseTimeout: player.timeout.pause
                               ? player.timeout.end
                               : false,
-                          textChannel: player.queue.channel.name,
+                          textChannel: player.queue.channel?.name,
                           channel:
                               client.guilds.cache.get(guildId).members.me.voice
                                   .channel?.name,
@@ -121,6 +121,7 @@ export default {
             status: 'success',
             response,
             version: version.version,
+            capabilities: ['search', 'skipto', 'move', 'clear', 'disconnect'],
         });
     },
 };
