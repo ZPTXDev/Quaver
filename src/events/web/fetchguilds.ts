@@ -11,7 +11,7 @@ import {
 import { type JSONResponse, settings, version } from '#src/lib/util';
 import { getJSONResponse } from '@zptxdev/zptx-lib';
 import CryptoJS from 'crypto-js';
-import type { APIGuild, Snowflake } from 'discord.js';
+import type { APIGuild, APIUser, Snowflake } from 'discord.js';
 import type { Socket } from 'socket.io';
 import { request } from 'undici';
 
@@ -21,11 +21,47 @@ type WebGuild = APIGuild & {
     track?: string;
     premium?: boolean;
     instances?: WebGuildInstanceSummary[];
+    userInVoiceWithBot?: boolean;
+    userVoiceInstanceId?: string | null;
 };
+
+function resolveUserVoicePresence(
+    client: QuaverClient,
+    guildId: Snowflake,
+    userId: Snowflake | undefined,
+    instances?: WebGuildInstanceSummary[],
+    fallbackChannelId?: Snowflake | null,
+): { userInVoiceWithBot: boolean; userVoiceInstanceId: string | null } {
+    if (!userId) {
+        return { userInVoiceWithBot: false, userVoiceInstanceId: null };
+    }
+    const cachedGuild = client.guilds.cache.get(guildId);
+    const userChannelId = cachedGuild?.voiceStates?.cache.get(userId)?.channelId;
+    if (!userChannelId) {
+        return { userInVoiceWithBot: false, userVoiceInstanceId: null };
+    }
+    if (instances) {
+        const match = instances.find(
+            (inst): boolean =>
+                !inst.unavailable && inst.channelId === userChannelId,
+        );
+        return match
+            ? { userInVoiceWithBot: true, userVoiceInstanceId: match.instanceId }
+            : { userInVoiceWithBot: false, userVoiceInstanceId: null };
+    }
+    const botChannelId =
+        cachedGuild?.members?.me?.voice?.channelId ?? fallbackChannelId ?? null;
+    const inVoice = Boolean(botChannelId && botChannelId === userChannelId);
+    return {
+        userInVoiceWithBot: inVoice,
+        userVoiceInstanceId: inVoice ? 'main' : null,
+    };
+}
 
 async function populateGuildStates(
     client: QuaverClient,
     guilds: WebGuild[],
+    userId?: Snowflake,
 ): Promise<WebGuild[]> {
     const inGuildIds: Snowflake[] = [];
     for (const guild of guilds) {
@@ -36,6 +72,8 @@ async function populateGuildStates(
             guild.idle = true;
             guild.track = '';
             guild.instances = undefined;
+            guild.userInVoiceWithBot = false;
+            guild.userVoiceInstanceId = null;
         }
     }
 
@@ -49,6 +87,8 @@ async function populateGuildStates(
                 guild.idle = true;
                 guild.track = '';
                 guild.instances = undefined;
+                guild.userInVoiceWithBot = false;
+                guild.userVoiceInstanceId = null;
                 continue;
             }
             const instances = summaries.get(guild.id) ?? [];
@@ -63,6 +103,10 @@ async function populateGuildStates(
                 guild.track = '';
             }
             guild.instances = instances;
+            Object.assign(
+                guild,
+                resolveUserVoicePresence(client, guild.id, userId, instances),
+            );
         }
         return guilds;
     }
@@ -72,6 +116,16 @@ async function populateGuildStates(
         const summary = getLocalGuildPlaybackSummary(client, guild.id);
         guild.idle = summary.idle;
         guild.track = summary.track;
+        Object.assign(
+            guild,
+            resolveUserVoicePresence(
+                client,
+                guild.id,
+                userId,
+                undefined,
+                summary.channelId,
+            ),
+        );
     }
     return guilds;
 }
@@ -80,14 +134,18 @@ export default {
     name: 'fetchguilds',
     once: false,
     async execute(
-        socket: Socket & { guilds: WebGuild[] },
+        socket: Socket & { guilds: WebGuild[]; user?: APIUser },
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         callback: (cb: Record<string, any>) => void,
         token?: string,
     ): Promise<void> {
         const { client } = await import('#src/main');
         if (socket.guilds) {
-            const guilds = await populateGuildStates(client, socket.guilds);
+            const guilds = await populateGuildStates(
+                client,
+                socket.guilds,
+                socket.user?.id,
+            );
             return callback({
                 status: 'success',
                 guilds,
@@ -111,7 +169,11 @@ export default {
             WebGuild[]
         >;
         if (response.message) return callback({ status: 'error-auth' });
-        const webGuilds = await populateGuildStates(client, response);
+        const webGuilds = await populateGuildStates(
+            client,
+            response,
+            socket.user?.id,
+        );
         if (settings.premiumEnabled) {
             for (const webGuild of webGuilds) {
                 if (!webGuild.botInGuild) continue;
@@ -121,6 +183,8 @@ export default {
                     webGuild.idle = true;
                     webGuild.track = '';
                     webGuild.instances = undefined;
+                    webGuild.userInVoiceWithBot = false;
+                    webGuild.userVoiceInstanceId = null;
                     continue;
                 }
                 const guild = await QuaverGuild.wrap(cachedGuild);

@@ -39,6 +39,10 @@ export enum UpdateItemType {
     Seek = 'seek',
     Remove = 'remove',
     Shuffle = 'shuffle',
+    SkipTo = 'skipto',
+    Move = 'move',
+    Clear = 'clear',
+    Disconnect = 'disconnect',
     AutoLyricsFeature = 'autoLyricsFeature',
     AutoPlayFeature = 'autoPlayFeature',
     SmartQueueFeature = 'smartQueueFeature',
@@ -53,6 +57,7 @@ export enum Response {
     InactiveSessionError = 'error-inactive-session',
     FeatureDisabledError = 'error-feature-disabled',
     FeatureNotWhitelistedError = 'error-feature-not-whitelisted',
+    FeatureConflictError = 'error-feature-conflict',
     BotPermissionError = 'error-bot-permission',
     BotTimedOutError = 'error-bot-timed-out',
     NoResultsError = 'error-no-results',
@@ -187,6 +192,35 @@ async function verifyAddBeforeMutation(
     return Response.Success;
 }
 
+async function resolvePlayerForAdd(
+    client: QuaverClient,
+    guild: WrappedGuild,
+    member: GuildMember,
+    targetVoiceChannelId: Snowflake,
+): Promise<
+    | { status: Response.Success; player: QuaverPlayer<QuaverNode> }
+    | { status: Response }
+> {
+    const existingPlayer = client.music.players.cache.get(guild.id);
+    if (existingPlayer?.voice.connected) {
+        if (
+            existingPlayer.voice.channelId &&
+            existingPlayer.voice.channelId !== targetVoiceChannelId
+        ) {
+            return { status: Response.ChannelMismatchError };
+        }
+        return { status: Response.Success, player: existingPlayer };
+    }
+    const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
+        member.voice.channel) as QuaverChannels;
+    const player = await guild.getPlayer({
+        textChannel: targetChannel,
+        voiceChannelId: targetVoiceChannelId,
+    });
+    if (!player) return { status: Response.GenericError };
+    return { status: Response.Success, player };
+}
+
 async function handleAddUpdate(
     client: QuaverClient,
     guild: WrappedGuild,
@@ -226,27 +260,20 @@ async function handleAddUpdate(
 
     const targetVoiceChannelId =
         options?.expectedVoiceChannelId ?? member.voice.channelId;
-    const existingPlayer = client.music.players.cache.get(guild.id);
-    let player: QuaverPlayer<QuaverNode> | undefined;
-    if (existingPlayer?.voice.connected) {
-        if (
-            existingPlayer.voice.channelId &&
-            existingPlayer.voice.channelId !== targetVoiceChannelId
-        ) {
-            return Response.ChannelMismatchError;
-        }
-        player = existingPlayer;
-    } else {
-        const targetChannel = (guild.channels.cache.get(targetVoiceChannelId) ??
-            member.voice.channel) as QuaverChannels;
-        player = await guild.getPlayer({
-            textChannel: targetChannel,
-            voiceChannelId: targetVoiceChannelId,
-        });
+    const playerResolution = await resolvePlayerForAdd(
+        client,
+        guild,
+        member,
+        targetVoiceChannelId,
+    );
+    if (
+        playerResolution.status !== Response.Success ||
+        !('player' in playerResolution)
+    ) {
+        return playerResolution.status;
     }
-    if (!player) return Response.GenericError;
 
-    const addResult = await player.addTracksToQueue(
+    const addResult = await playerResolution.player.addTracksToQueue(
         resolvedTracks.tracks,
         user.id,
         false,
@@ -255,7 +282,7 @@ async function handleAddUpdate(
     if (addResult === PlayerResponse.RestartInProgress) {
         return Response.GenericError;
     }
-    guild.sendWebUpdate('queueUpdate', player.decorateQueue());
+    guild.sendWebUpdate('queueUpdate', playerResolution.player.decorateQueue());
     return Response.Success;
 }
 
@@ -471,6 +498,201 @@ async function handleGuildFeatureUpdate(
     return Response.Success;
 }
 
+async function handleSkipToUpdate(
+    guild: WrappedGuild,
+    player: QuaverPlayer<QuaverNode>,
+    user: WebActorUser,
+    index: unknown,
+    actor: WebActor,
+    deadlineAt?: number,
+): Promise<Response> {
+    if (
+        typeof index !== 'number' ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= player.queue.tracks.length
+    ) {
+        return Response.GenericError;
+    }
+    const targetTrack = player.queue.tracks[index];
+    const currentTrack = player.queue.current;
+    if (!targetTrack || !currentTrack) return Response.GenericError;
+    const member = (await guild.members.fetch(user.id)) as GuildMember;
+    const requesterStatus = await getRequesterStatus(
+        currentTrack,
+        member,
+        player.queue.channel,
+    );
+    if (requesterStatus === RequesterStatus.NotRequester) {
+        return Response.AuthenticationError;
+    }
+    const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
+    const response = await player.skipToQueuedTrack(
+        index + 1,
+        actor,
+        showArtist,
+        {
+            expectedCurrentTrackId: currentTrack.id,
+            expectedCurrentTrack: currentTrack,
+            expectedTargetTrackId: targetTrack.id,
+            expectedTargetTrack: targetTrack,
+            prewrappedGuild: guild,
+        },
+    );
+    if (response === PlayerResponse.AdPlaying) return Response.AdPlayingError;
+    if (response === PlayerResponse.FeatureConflict) {
+        return Response.FeatureConflictError;
+    }
+    if (response === PlayerResponse.InsufficientPermissions) {
+        return Response.AuthenticationError;
+    }
+    return response === PlayerResponse.Success
+        ? Response.Success
+        : Response.GenericError;
+}
+
+async function handleMoveUpdate(
+    guild: WrappedGuild,
+    player: QuaverPlayer<QuaverNode>,
+    user: WebActorUser,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    value: any,
+    actor: WebActor,
+    deadlineAt?: number,
+): Promise<Response> {
+    const from = value?.from;
+    const to = value?.to;
+    if (
+        typeof from !== 'number' ||
+        typeof to !== 'number' ||
+        !Number.isInteger(from) ||
+        !Number.isInteger(to) ||
+        from < 0 ||
+        to < 0 ||
+        from >= player.queue.tracks.length ||
+        to >= player.queue.tracks.length ||
+        from === to
+    ) {
+        return Response.GenericError;
+    }
+    const track = player.queue.tracks[from];
+    if (!track) return Response.GenericError;
+    const member = (await guild.members.fetch(user.id)) as GuildMember;
+    const requesterStatus = await getRequesterStatus(
+        track,
+        member,
+        player.queue.channel,
+    );
+    if (requesterStatus === RequesterStatus.NotRequester) {
+        return Response.AuthenticationError;
+    }
+    const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
+    const response = await player.moveQueuedTrack(
+        from + 1,
+        to + 1,
+        actor,
+        showArtist,
+        {
+            expectedTrackId: track.id,
+            expectedTrack: track,
+            prewrappedGuild: guild,
+        },
+    );
+    if (response === PlayerResponse.FeatureConflict) {
+        return Response.FeatureConflictError;
+    }
+    return response === PlayerResponse.Success
+        ? Response.Success
+        : Response.GenericError;
+}
+
+async function handleClearUpdate(
+    guild: WrappedGuild,
+    player: QuaverPlayer<QuaverNode>,
+    user: WebActorUser,
+    value: unknown,
+    actor: WebActor,
+    deadlineAt?: number,
+): Promise<Response> {
+    if (player.queue.tracks.length === 0) return Response.GenericError;
+    const member = (await guild.members.fetch(user.id)) as GuildMember;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
+    if (value === 'mine') {
+        const userTracks = player.queue.tracks.filter(
+            (track): boolean => track.requesterId === user.id,
+        );
+        if (userTracks.length === 0) return Response.GenericError;
+        const removedIds = new Set(
+            userTracks
+                .map((track): string => track.id)
+                .filter((id): boolean => Boolean(id)),
+        );
+        player.queue.tracks = player.queue.tracks.filter(
+            (track): boolean => track.requesterId !== user.id,
+        );
+        player.logSessionEvent('QUEUE_CLEAR_MINE', actor);
+        if (player.memory.originalQueue) {
+            player.memory.originalQueue = player.memory.originalQueue.filter(
+                (track): boolean => track.requesterId !== user.id,
+            );
+        }
+        if (player.memory.shuffledQueue && removedIds.size > 0) {
+            player.memory.shuffledQueue = player.memory.shuffledQueue.filter(
+                (id): boolean => !removedIds.has(id),
+            );
+        }
+        guild.sendWebUpdate('queueUpdate', player.decorateQueue());
+        return Response.Success;
+    }
+    const hasManageGuild = member?.permissions.has(
+        PermissionsBitField.Flags.ManageGuild,
+    );
+    const response = await player.clearQueue(actor, {
+        prewrappedGuild: guild,
+        requiredRequesterId: hasManageGuild ? undefined : user.id,
+    });
+    if (response === PlayerResponse.InsufficientPermissions) {
+        return Response.AuthenticationError;
+    }
+    return response === PlayerResponse.Success
+        ? Response.Success
+        : Response.GenericError;
+}
+
+async function handleDisconnectUpdate(
+    guild: WrappedGuild,
+    player: QuaverPlayer<QuaverNode>,
+    user: WebActorUser,
+    actor: WebActor,
+    deadlineAt?: number,
+): Promise<Response> {
+    const member = (await guild.members.fetch(user.id)) as GuildMember;
+    if (isPastDeadline(deadlineAt)) return Response.GenericError;
+    const hasManageGuild = member?.permissions.has(
+        PermissionsBitField.Flags.ManageGuild,
+    );
+    const response = await player.disconnect(
+        member?.voice?.channelId ?? undefined,
+        actor,
+        {
+            prewrappedGuild: guild,
+            requireAloneUserId: hasManageGuild ? undefined : user.id,
+            restoreAdPlaytime: true,
+        },
+    );
+    if (response === PlayerResponse.FeatureConflict) {
+        return Response.FeatureConflictError;
+    }
+    if (response === PlayerResponse.InsufficientPermissions) {
+        return Response.AuthenticationError;
+    }
+    return response === PlayerResponse.Success
+        ? Response.Success
+        : Response.GenericError;
+}
+
 async function handlePlayerControlUpdate(
     client: QuaverClient,
     guild: WrappedGuild,
@@ -535,6 +757,41 @@ async function handlePlayerControlUpdate(
         case UpdateItemType.Shuffle:
             await player.setShuffle(item.value, actor);
             return Response.Success;
+        case UpdateItemType.SkipTo:
+            return handleSkipToUpdate(
+                guild,
+                player,
+                user,
+                item.value,
+                actor,
+                deadlineAt,
+            );
+        case UpdateItemType.Move:
+            return handleMoveUpdate(
+                guild,
+                player,
+                user,
+                item.value,
+                actor,
+                deadlineAt,
+            );
+        case UpdateItemType.Clear:
+            return handleClearUpdate(
+                guild,
+                player,
+                user,
+                item.value,
+                actor,
+                deadlineAt,
+            );
+        case UpdateItemType.Disconnect:
+            return handleDisconnectUpdate(
+                guild,
+                player,
+                user,
+                actor,
+                deadlineAt,
+            );
         case UpdateItemType.StayFeature:
             return handleStayFeatureUpdate(
                 client,
