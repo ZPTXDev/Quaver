@@ -10,7 +10,6 @@ import {
     ButtonStyle,
     ContainerBuilder,
     ContainerComponent,
-    escapeMarkdown,
     ModalBuilder,
     SeparatorBuilder,
     TextDisplayBuilder,
@@ -95,9 +94,9 @@ export default new ButtonHandler().setExecute(
                                 if (track.info.title === track.info.uri) {
                                     trackDisplay = `${sourcePrefix}**${track.info.uri}**`;
                                 } else if (showArtist && track.info.author) {
-                                    trackDisplay = `${sourcePrefix}[**${escapeMarkdown(cleanURIForMarkdown(track.info.author))} - ${escapeMarkdown(cleanURIForMarkdown(track.info.title))}**](${track.info.uri})`;
+                                    trackDisplay = `${sourcePrefix}[**${cleanURIForMarkdown(track.info.author)} - ${cleanURIForMarkdown(track.info.title)}**](${track.info.uri})`;
                                 } else {
-                                    trackDisplay = `${sourcePrefix}[**${escapeMarkdown(cleanURIForMarkdown(track.info.title))}**](${track.info.uri})`;
+                                    trackDisplay = `${sourcePrefix}[**${cleanURIForMarkdown(track.info.title)}**](${track.info.uri})`;
                                 }
 
                                 const indexStr = `\`${(firstIndex + index)
@@ -117,10 +116,10 @@ export default new ButtonHandler().setExecute(
                                         const urlLength = track.info.uri.length + 8;
                                         const maxTitleLength = maxTrackDisplayLength - sourcePrefix.length - urlLength - ellipsis.length;
                                         if (showArtist && track.info.author) {
-                                            const titlePart = `${escapeMarkdown(cleanURIForMarkdown(track.info.author))} - ${escapeMarkdown(cleanURIForMarkdown(track.info.title))}`;
+                                            const titlePart = `${cleanURIForMarkdown(track.info.author)} - ${cleanURIForMarkdown(track.info.title)}`;
                                             trackDisplay = `${sourcePrefix}[**${titlePart.substring(0, maxTitleLength)}${ellipsis}**](${track.info.uri})`;
                                         } else {
-                                            const titlePart = escapeMarkdown(cleanURIForMarkdown(track.info.title));
+                                            const titlePart = cleanURIForMarkdown(track.info.title);
                                             trackDisplay = `${sourcePrefix}[**${titlePart.substring(0, maxTitleLength)}${ellipsis}**](${track.info.uri})`;
                                         }
                                     }

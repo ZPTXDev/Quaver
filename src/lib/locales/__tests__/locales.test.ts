@@ -81,6 +81,25 @@ describe('locales module', () => {
         expect(
             getLocaleString('en', 'GREETINGS.GOODBYE' as any, 'Alice', 'Bob'),
         ).toBe('Goodbye, Alice and Bob!');
+        expect(
+            getLocaleString(
+                'en',
+                'GREETINGS.WELCOME' as any,
+                '[*NSYNC - It\'s Gonna Be Me](https://www.deezer.com/track/632488)',
+            ),
+        ).toBe(
+            'Welcome, [*NSYNC - It\'s Gonna Be Me](https://www.deezer.com/track/632488)!',
+        );
+        expect(
+            getLocaleString(
+                'en',
+                'GREETINGS.GOODBYE' as any,
+                '*Alice*',
+                '[*NSYNC](https://www.deezer.com/track/632488)',
+            ),
+        ).toBe(
+            'Goodbye, \\*Alice\\* and [*NSYNC](https://www.deezer.com/track/632488)!',
+        );
 
         const edge = new Collection<string, unknown>();
         edge.set('en', { MSG: 'Keep %0 %2 and %9; use %1' });

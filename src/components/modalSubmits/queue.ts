@@ -9,7 +9,6 @@ import {
     ButtonBuilder,
     ButtonStyle,
     ContainerBuilder,
-    escapeMarkdown,
     SeparatorBuilder,
     TextDisplayBuilder,
 } from 'discord.js';
@@ -71,9 +70,9 @@ export default new ModalSubmitHandler().setExecute(
                                 if (track.info.title === track.info.uri) {
                                     trackDisplay = `**${track.info.uri}**`;
                                 } else if (showArtist && track.info.author) {
-                                    trackDisplay = `[**${escapeMarkdown(cleanURIForMarkdown(track.info.author))} - ${escapeMarkdown(cleanURIForMarkdown(track.info.title))}**](${track.info.uri})`;
+                                    trackDisplay = `[**${cleanURIForMarkdown(track.info.author)} - ${cleanURIForMarkdown(track.info.title)}**](${track.info.uri})`;
                                 } else {
-                                    trackDisplay = `[**${escapeMarkdown(cleanURIForMarkdown(track.info.title))}**](${track.info.uri})`;
+                                    trackDisplay = `[**${cleanURIForMarkdown(track.info.title)}**](${track.info.uri})`;
                                 }
                                 return `\`${(firstIndex + index)
                                     .toString()
