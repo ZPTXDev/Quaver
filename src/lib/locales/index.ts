@@ -1,5 +1,6 @@
 import type { LocaleKey } from '#src/lib/locales';
-import { Collection, escapeMarkdown } from 'discord.js';
+import { escapeMarkdownPreservingLinks } from '#src/lib/util/markdown';
+import { Collection } from 'discord.js';
 import { get } from 'lodash-es';
 
 export enum Language {
@@ -42,7 +43,7 @@ export function getLocaleString(
         localeString = get(strings, stringPath);
     }
     if (!localeString) return stringPath;
-    const safeVars = vars.map((v): string => encodeURI(escapeMarkdown(v)));
+    const safeVars = vars.map((v): string => encodeURI(escapeMarkdownPreservingLinks(v)));
     const varMap: Record<string, string> = {};
     safeVars.forEach((v, i): void => {
         varMap[`%${i + 1}`] = v;

@@ -15,6 +15,7 @@ import {
     queryOverrides,
     sourceManagers,
 } from '../constants';
+import { escapeMarkdownPreservingLinks } from '../markdown';
 import {
     buildMessageOptions,
     cleanURIForMarkdown,
@@ -240,6 +241,79 @@ describe('util module', () => {
             expect(escapeMarkdown('*_~`|\\normal')).toBe(
                 '\\*\\_\\~\\`\\|\\\\normal',
             );
+        });
+
+        it('escapes markdown outside masked links and leaves link labels untouched', () => {
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[*NSYNC - It\'s Gonna Be Me](https://www.deezer.com/track/632488)',
+                ),
+            ).toBe(
+                '[*NSYNC - It\'s Gonna Be Me](https://www.deezer.com/track/632488)',
+            );
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '*bold* [*NSYNC](https://x.com) _text_',
+                ),
+            ).toBe('\\*bold\\* [*NSYNC](https://x.com) \\_text\\_');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[one](https://x.com/a~~b) and [two](https://x.com/a**b)',
+                ),
+            ).toBe(
+                '[one](https://x.com/a~~b) and [two](https://x.com/a**b)',
+            );
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[a](https://x.com/a_b) *x* [b](https://x.com/b)',
+                ),
+            ).toBe(
+                '[a](https://x.com/a_b) \\*x\\* [b](https://x.com/b)',
+            );
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[foo [bar]](https://en.wikipedia.org/wiki/Foo_(bar))',
+                ),
+            ).toBe(
+                '[foo [bar]](https://en.wikipedia.org/wiki/Foo_(bar))',
+            );
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[foo](https://x.com/a(b(c)))',
+                ),
+            ).toBe('[foo](https://x.com/a(b(c)))');
+            expect(
+                escapeMarkdownPreservingLinks('plain [not a link] text'),
+            ).toBe('plain [not a link] text');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[not a link\n*bold*](https://x.com)',
+                ),
+            ).toBe('[not a link\n\\*bold\\*](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[label\\\n*bold*](https://x.com)',
+                ),
+            ).toBe('[label\\\\\n\\*bold\\*](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[*NSYNC - Track\\](https://x.com)',
+                ),
+            ).toBe('[*NSYNC - Track\\](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks('[*foo*](bar)'),
+            ).toBe('[\\*foo\\*](bar)');
+            expect(
+                escapeMarkdownPreservingLinks('[*foo*]()'),
+            ).toBe('[\\*foo\\*]()');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[*foo*](https://x.com *bar*)',
+                ),
+            ).toBe('[\\*foo\\*](https://x.com \\*bar\\*)');
+            expect(
+                escapeMarkdownPreservingLinks('[](https://x.com)'),
+            ).toBe('[](https://x.com)');
         });
 
         it('formats text, timed, and invalid lyrics responses', () => {
