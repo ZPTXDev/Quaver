@@ -295,6 +295,25 @@ describe('util module', () => {
                     '[label\\\n*bold*](https://x.com)',
                 ),
             ).toBe('[label\\\\\n\\*bold\\*](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[*NSYNC - Track\\](https://x.com)',
+                ),
+            ).toBe('[*NSYNC - Track\\](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks('[*foo*](bar)'),
+            ).toBe('[\\*foo\\*](bar)');
+            expect(
+                escapeMarkdownPreservingLinks('[*foo*]()'),
+            ).toBe('[\\*foo\\*]()');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[*foo*](https://x.com *bar*)',
+                ),
+            ).toBe('[\\*foo\\*](https://x.com \\*bar\\*)');
+            expect(
+                escapeMarkdownPreservingLinks('[](https://x.com)'),
+            ).toBe('[](https://x.com)');
         });
 
         it('formats text, timed, and invalid lyrics responses', () => {

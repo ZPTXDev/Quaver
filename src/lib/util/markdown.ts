@@ -1,5 +1,7 @@
 import { escapeMarkdown } from 'discord.js';
 
+const httpUrl = /^(?:https?:\/\/[^\s<>]+|<https?:\/\/[^\s<>]+>)$/;
+
 function findClosing(
     text: string,
     start: number,
@@ -10,12 +12,6 @@ function findClosing(
     for (let index = start; index < text.length; index++) {
         const char = text[index];
         if (char === '\n' || char === '\r') return -1;
-        if (char === '\\') {
-            const next = text[index + 1];
-            if (next === '\n' || next === '\r') return -1;
-            index++;
-            continue;
-        }
         if (char === open) {
             depth++;
         } else if (char === close) {
@@ -52,6 +48,10 @@ export function escapeMarkdownPreservingLinks(text: string): string {
         }
         const urlEnd = findClosing(text, labelEnd + 1, '(', ')');
         if (urlEnd === -1) {
+            index++;
+            continue;
+        }
+        if (labelEnd === index + 1 || !httpUrl.test(text.slice(labelEnd + 2, urlEnd))) {
             index++;
             continue;
         }
