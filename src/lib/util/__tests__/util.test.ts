@@ -290,6 +290,11 @@ describe('util module', () => {
                     '[not a link\n*bold*](https://x.com)',
                 ),
             ).toBe('[not a link\n\\*bold\\*](https://x.com)');
+            expect(
+                escapeMarkdownPreservingLinks(
+                    '[label\\\n*bold*](https://x.com)',
+                ),
+            ).toBe('[label\\\\\n\\*bold\\*](https://x.com)');
         });
 
         it('formats text, timed, and invalid lyrics responses', () => {

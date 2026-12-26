@@ -11,6 +11,8 @@ function findClosing(
         const char = text[index];
         if (char === '\n' || char === '\r') return -1;
         if (char === '\\') {
+            const next = text[index + 1];
+            if (next === '\n' || next === '\r') return -1;
             index++;
             continue;
         }
