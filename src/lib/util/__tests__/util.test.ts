@@ -109,6 +109,25 @@ describe('util module', () => {
             ).resolves.toBe(RequesterStatus.Requester);
         });
 
+        it('returns NotRequester for a non-requester when the channel is missing', async () => {
+            data.guild = { get: vi.fn(async () => undefined) } as any;
+            const track: any = { requesterId: 'other' };
+            const member = makeGuildMember({ id: 'regular-user' });
+            await expect(
+                getRequesterStatus(track, member, undefined as any),
+            ).resolves.toBe(RequesterStatus.NotRequester);
+        });
+
+        it('returns ManagerBypass for a manager when the channel is missing', async () => {
+            data.guild = { get: vi.fn(async () => undefined) } as any;
+            testSettings.managers = ['manager-1'];
+            const track: any = { requesterId: 'other' };
+            const member = makeGuildMember({ id: 'manager-1' });
+            await expect(
+                getRequesterStatus(track, member, undefined as any),
+            ).resolves.toBe(RequesterStatus.ManagerBypass);
+        });
+
         it('returns RoleBypass when member holds guild DJ role', async () => {
             data.guild = { get: vi.fn(async () => 'dj-role-1') } as any;
             const track: any = { requesterId: 'other' };

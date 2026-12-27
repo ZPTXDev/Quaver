@@ -93,9 +93,9 @@ export async function getRequesterStatus(
     const dj = djRole && member.roles.cache.has(djRole);
     if (dj) return RequesterStatus.RoleBypass;
     const guildManager =
-        channel
-            .permissionsFor(member)
-            .missing(PermissionsBitField.Flags.ManageGuild).length === 0;
+        channel?.permissionsFor(member)?.missing(
+            PermissionsBitField.Flags.ManageGuild,
+        ).length === 0;
     if (guildManager) return RequesterStatus.PermissionBypass;
     const botManager = settings.managers.includes(member.id);
     if (botManager) return RequesterStatus.ManagerBypass;
