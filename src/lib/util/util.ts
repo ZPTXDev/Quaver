@@ -84,7 +84,7 @@ export async function getRequesterStatus(
     channel: QuaverChannels,
 ): Promise<RequesterStatus> {
     // Autoplay tracks (requested by the bot, but not ads) can be controlled by anyone
-    if (track.requesterId === channel.client.user.id && !track.isAd) return RequesterStatus.Requester;
+    if (track.requesterId === member.client.user.id && !track.isAd) return RequesterStatus.Requester;
     if (track.requesterId === member.id) return RequesterStatus.Requester;
     const djRole = await data.guild.get<Snowflake>(
         member.guild.id,

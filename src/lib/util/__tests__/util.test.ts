@@ -41,6 +41,7 @@ function makeGuildMember(overrides: Record<string, any> = {}): any {
         guild: { id: 'guild-1' },
         roles: { cache: new Map<string, unknown>() },
         voice: { channelId: 'vc-1' },
+        client: { user: { id: 'bot-1' } },
         ...overrides,
     };
     for (const [key, value] of Object.entries(props)) {
@@ -97,6 +98,14 @@ describe('util module', () => {
             const member = makeGuildMember({ id: 'user-1' });
             await expect(
                 getRequesterStatus(track, member, makeChannel()),
+            ).resolves.toBe(RequesterStatus.Requester);
+        });
+
+        it('does not throw when the player has no bound text channel', async () => {
+            const track: any = { requesterId: 'user-1' };
+            const member = makeGuildMember({ id: 'user-1' });
+            await expect(
+                getRequesterStatus(track, member, undefined as any),
             ).resolves.toBe(RequesterStatus.Requester);
         });
 

@@ -82,7 +82,13 @@ export default new ChatInputCommandHandler()
             );
             return;
         }
-        const response = await player.moveQueuedTrack(oldPosition, newPosition, interaction.user, showArtist);
+        const response = await player.moveQueuedTrack(
+            oldPosition,
+            newPosition,
+            interaction.user,
+            showArtist,
+            track?.id,
+        );
         switch (response) {
             case PlayerResponse.QueueInsufficientTracks:
                 await interaction.replyHandler.reply(

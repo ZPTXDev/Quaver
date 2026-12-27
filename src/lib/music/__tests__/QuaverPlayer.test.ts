@@ -302,6 +302,10 @@ describe('QuaverPlayer', () => {
         expect(await player.moveQueuedTrack(0, 2)).toBe(
             PlayerResponse.InputOutOfRange,
         );
+        expect(
+            await player.moveQueuedTrack(1, 2, 'user-1', false, 'stale-id'),
+        ).toBe(PlayerResponse.InputOutOfRange);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual(['t3', 't4', 't2']);
 
         expect(await player.setShuffle(true, 'user-1')).toBe(
             PlayerResponse.Success,

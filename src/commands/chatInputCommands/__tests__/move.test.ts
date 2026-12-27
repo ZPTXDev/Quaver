@@ -23,6 +23,7 @@ function makeInteraction(memberId: string): any {
         id: memberId,
         guild: { id: 'guild-1' },
         roles: { cache: new Set<string>() },
+        client: { user: { id: 'bot-1' } },
     };
     return {
         guild: { id: 'guild-1' },
@@ -94,6 +95,7 @@ describe('move command', () => {
             2,
             interaction.user,
             true,
+            't1',
         );
     });
 });

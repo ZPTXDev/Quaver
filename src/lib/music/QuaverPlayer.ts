@@ -717,6 +717,7 @@ export class QuaverPlayer<
      * @param newPosition - The new position of the track.
      * @param actor - The user who triggered the change.
      * @param showArtist - Whether to include the artist name in the session log.
+     * @param expectedTrackId - Optional authorized track ID to verify at mutation time.
      * @returns Whether the track was moved.
      */
     async moveQueuedTrack(
@@ -724,6 +725,7 @@ export class QuaverPlayer<
         newPosition: number,
         actor?: { id: string; tag: string } | string | null,
         showArtist = false,
+        expectedTrackId?: string,
     ): Promise<PlayerResponse> {
         if (this.queue.tracks.length <= 1) {
             return PlayerResponse.QueueInsufficientTracks;
@@ -741,6 +743,12 @@ export class QuaverPlayer<
             return PlayerResponse.FeatureConflict;
         }
         const guild = await QuaverGuild.wrap(this.guild);
+        if (
+            expectedTrackId !== undefined &&
+            this.queue.tracks[oldPosition - 1]?.id !== expectedTrackId
+        ) {
+            return PlayerResponse.InputOutOfRange;
+        }
         const moved = this.queue.tracks.splice(oldPosition - 1, 1)[0];
         this.queue.tracks.splice(newPosition - 1, 0, moved);
         this.logSessionEvent(
