@@ -111,7 +111,9 @@ export default {
             // upcoming tracks, taking the new current into account.
             queue.player.recomputeQueue();
         }
-        await queue.player.pause(false);
+        if (!queue.player.restoredPaused) {
+            await queue.player.pause(false);
+        }
         guild.sendWebUpdate('pauseUpdate', queue.player.paused);
         if (queue.player.timeout.standard) {
             clearTimeout(queue.player.timeout.standard);

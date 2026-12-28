@@ -153,6 +153,7 @@ export class QuaverPlayer<
         serverDeaf?: boolean;
     } = {};
     restoredFromResumedSession?: boolean;
+    restoredPaused?: boolean;
     // overriding native queue type
     queue!: QuaverQueue;
     memory: {
@@ -811,6 +812,7 @@ export class QuaverPlayer<
             // When resuming after a long pause, ensure we have a track to play
             const hasCurrentTrack = this.queue.current && (this.playing || this.paused);
             await this.resume();
+            this.restoredPaused = false;
             this.timeout.pausedAlone = false;
 
             // Track resume time and pause duration for trackEnd to detect premature ends
@@ -1172,6 +1174,7 @@ export class QuaverPlayer<
                 ? getTrackMarkdownLocaleString(this.queue.current, showArtist)
                 : null,
         );
+        this.restoredPaused = false;
         await this.queue.skip();
         await this.queue.start(true);
         return PlayerResponse.Success;
@@ -1245,6 +1248,7 @@ export class QuaverPlayer<
             actor,
             getTrackMarkdownLocaleString(previousTrack, showArtist),
         );
+        this.restoredPaused = false;
         await this.play(previousTrack);
 
         return PlayerResponse.Success;
@@ -1269,6 +1273,7 @@ export class QuaverPlayer<
         delete this.memory.shuffledQueue;
         // Mark that user explicitly stopped - prevents autoplay from triggering
         this.memory.userStopped = true;
+        this.restoredPaused = false;
         // Skip current track - trackEnd handler will see the queue is empty
         await this.queue.skip();
         // Manually advance queue to nullify current and emit finish event

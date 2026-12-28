@@ -625,6 +625,83 @@ describe('music event handlers', () => {
         expect(env.player.play).toHaveBeenCalled();
         expect(env.player.seekTo).toHaveBeenCalledWith(5000);
         expect(env.player.timeout.standard).toBeDefined();
+        expect(env.player.restoredPaused).toBe(true);
+    });
+
+    it('does not unpause a human-paused restored player when the restored track starts', async () => {
+        const trackStart = (await import('../trackStart')).default;
+
+        const restoredEnv = makeEventEnv({ format: 'simple' });
+        const restoredTrack = makeTrack('restored-paused');
+        restoredEnv.queue.current = restoredTrack;
+        restoredEnv.player.restoredPaused = true;
+        await trackStart.execute(restoredEnv.queue, restoredTrack);
+        expect(restoredEnv.player.pause).not.toHaveBeenCalled();
+
+        const normalEnv = makeEventEnv({ format: 'simple' });
+        const normalTrack = makeTrack('normal');
+        normalEnv.queue.current = normalTrack;
+        await trackStart.execute(normalEnv.queue, normalTrack);
+        expect(normalEnv.player.pause).toHaveBeenCalledWith(false);
+    });
+
+    it('re-pauses a human-paused restored player when Lavalink resumes it playing', async () => {
+        const readyHandler = (await import('../ready')).default;
+        const { PlayerStateManager } = await import('#src/lib/music');
+        testSettings.sessionRecovery = { enabled: true, maxAge: 3600, maxAttempts: 2 };
+
+        const env = makeEventEnv({ stayEnabled: true });
+        env.player.paused = false;
+        env.player.playing = true;
+        env.player.restoredFromResumedSession = true;
+        env.player.node = { ws: { session: { id: 'sess-1' } } };
+        env.player.api = { session: { id: 'sess-1' } };
+
+        const snap = {
+            version: 1,
+            guildId: 'g-1',
+            voiceChannelId: 'vc-1',
+            textChannelId: 'tc-1',
+            volume: 100,
+            playing: true,
+            paused: true,
+            position: 5000,
+            loop: LoopType.None,
+            queue: { current: makeTrack('snap-paused'), tracks: [] },
+            effects: { bassboost: false, nightcore: false },
+            memory: { shuffle: false, alternate: false, isAdPlaying: false },
+            sessionLogs: [
+                {
+                    timestamp: 1,
+                    action: 'PAUSE',
+                    userId: 'u-1',
+                    userTag: 'User#1',
+                    details: null,
+                },
+            ],
+        };
+        vi.spyOn(PlayerStateManager.prototype, 'delete').mockResolvedValue(undefined);
+        vi.spyOn(PlayerStateManager.prototype, 'save').mockResolvedValue(undefined);
+        vi.spyOn(PlayerStateManager.prototype, 'read').mockResolvedValueOnce({
+            'g-1': snap,
+        } as any);
+        vi.spyOn(PlayerStateManager.prototype, 'shouldRestore').mockReturnValueOnce(true);
+        data.guild.instance.iterator = vi.fn(() => ({
+            next: vi
+                .fn()
+                .mockResolvedValueOnce({ done: false, value: ['g-1', {}] })
+                .mockResolvedValue({ done: true, value: undefined }),
+            [Symbol.asyncIterator]() {
+                return this;
+            },
+        })) as any;
+
+        await readyHandler.execute({ took: 5, resumed: true });
+        expect(env.player.setPause).toHaveBeenCalledWith(true, {
+            id: 'u-1',
+            tag: 'User#1',
+        });
+        expect(env.player.restoredPaused).toBe(true);
     });
 
     it('covers trackException.ts and trackStuck.ts missing tracks, limits, post-pause skips, and fallback failures', async () => {
