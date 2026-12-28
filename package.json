@@ -13,7 +13,7 @@
     "cache-manager": "^7.2.12",
     "cacheable": "^2.6.0",
     "crypto-js": "^4.2.0",
-    "discord.js": "^14.28.1",
+    "discord.js": "^14.29.0",
     "express": "^5.3.0",
     "hangul-romanization": "^1.0.1",
     "keyv": "^5.6.0",
