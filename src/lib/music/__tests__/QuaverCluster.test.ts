@@ -11,6 +11,7 @@ import { QuaverCluster } from '../QuaverCluster';
 import { QuaverNode } from '../QuaverNode';
 import type { QuaverPlayerManager } from '../QuaverPlayerManager';
 import { LoopType } from '../QuaverQueue';
+import { PlayerResponse } from '../types';
 
 function makeTrack(id: string): QuaverSong {
     return {
@@ -303,6 +304,49 @@ describe('QuaverNode, QuaverPlayerManager, ClusterPlayerManager, and QuaverClust
             },
         ]);
         expect(await manager.fetch(true)).toHaveLength(1);
+    });
+
+    it('preserves the previous volume across restore so unmuting restores it', async () => {
+        const { client, guild } = makeMockClientAndGuild();
+        const node = new QuaverNode(
+            {
+                info: { host: '127.0.0.1', port: 2333, auth: 'pw' },
+                discord: { userId: 'bot-1', sendGatewayCommand: vi.fn() },
+            },
+            client,
+        );
+        setNodeReady(node, makeMockSession('node-1'));
+
+        const manager = node.players as QuaverPlayerManager;
+        const track = makeTrack('t-1');
+        const snapshot = {
+            version: 1,
+            guildId: 'g-1',
+            voiceChannelId: 'vc-1',
+            textChannelId: 'tc-1',
+            volume: 0,
+            playing: true,
+            paused: false,
+            position: 5000,
+            loop: LoopType.None,
+            queue: { current: track, tracks: [track] },
+            effects: { bassboost: false, nightcore: false },
+            memory: {
+                shuffle: false,
+                alternate: false,
+                isAdPlaying: false,
+                previousVolume: 75,
+            },
+            sessionLogs: [],
+        };
+
+        const restored = await manager.createFromJSON(guild, snapshot as any, false);
+        expect(restored.volume).toBe(0);
+        expect(restored.memory.previousVolume).toBe(75);
+
+        expect(await restored.unmute()).toBe(PlayerResponse.Success);
+        expect(restored.volume).toBe(75);
+        expect(restored.memory.previousVolume).toBeUndefined();
     });
 
     it('routes players by region, affinity/exploration, and penalty load balancing', async () => {
