@@ -9,7 +9,7 @@
     "@discordjs/rest": "^2.6.3",
     "@keyv/sqlite": "^4.0.8",
     "@zptxdev/zptx-lib": "^1.1.0",
-    "adm-zip": "^0.6.1",
+    "adm-zip": "^0.7.2",
     "cache-manager": "^7.2.12",
     "cacheable": "^2.6.0",
     "crypto-js": "^4.2.0",
