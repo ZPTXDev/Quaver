@@ -23,8 +23,8 @@ dependencies:
     specifier: ^1.1.0
     version: 1.1.0
   adm-zip:
-    specifier: ^0.6.1
-    version: 0.6.1
+    specifier: ^0.7.2
+    version: 0.7.2
   cache-manager:
     specifier: ^7.2.12
     version: 7.2.12
@@ -914,7 +914,7 @@ packages:
     resolution: {integrity: sha512-4BJwT30zsKqyYk+PgJS+LQzVrLh0bHragg9etHGg679uuBbNDbSaLsJy+DaJQZM8AvESHB+t3ruVzbrn6BUsMQ==}
     deprecated: This is a stub types definition. adm-zip provides its own type definitions, so you do not need this installed.
     dependencies:
-      adm-zip: 0.6.1
+      adm-zip: 0.7.2
     dev: true
 
   /@types/body-parser@1.19.6:
@@ -1394,8 +1394,8 @@ packages:
     hasBin: true
     dev: true
 
-  /adm-zip@0.6.1:
-    resolution: {integrity: sha512-Xwrja8nx9e5o2N1my4DsKCeKpdrnACyr1wtbPxBDgGzKzKyE9kRtBFA8mWldI+RVlD7CBZNWY/wQ2+ydwOR6kQ==}
+  /adm-zip@0.7.2:
+    resolution: {integrity: sha512-CJF4QmAfkrlQOAiIspSQ7q7YKDJBRrWfl3Su+X2+icwjRR9s6n/3ImYIhKnFF8yUJM19SDEaTn0XXciQdN6bwQ==}
     engines: {node: '>=14.0'}
 
   /agent-base@6.0.2:
@@ -1899,12 +1899,12 @@ packages:
     engines: {node: '>= 0.8'}
     dev: false
 
-  /encoding@0.1.14:
-    resolution: {integrity: sha512-pqH+jIxIhwX5U4w+Tnu3jjowTo5QTACbqef2C5Cw2RhApr7COQqgnai53u8VbtqjWRcSoAcTf7uZ62dO5kC8Iw==}
+  /encoding@0.1.15:
+    resolution: {integrity: sha512-p6tBRe/MBVobrUKPp6re2SWxGCZyeZSsRG3maVzn+UyWVrEJs3daqLK1IHXtWDdulwmt/xKmItksuqbLDri9ig==}
     engines: {node: '>=20.0.0'}
     requiresBuild: true
     dependencies:
-      iconv-lite: 0.7.3
+      iconv-lite: 0.7.4
     dev: false
     optional: true
 
@@ -2542,6 +2542,15 @@ packages:
       safer-buffer: 2.1.2
     dev: false
 
+  /iconv-lite@0.7.4:
+    resolution: {integrity: sha512-JIWRI772uq3lLY2dGXobofJrNapseScFiTWtnDpC4PP+QnoFjP6AFx0xgTofV5NWnK8U3ZxapTj7HV6jOumurA==}
+    engines: {node: '>=0.10.0'}
+    requiresBuild: true
+    dependencies:
+      safer-buffer: 2.1.2
+    dev: false
+    optional: true
+
   /ieee754@1.2.1:
     resolution: {integrity: sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA==}
     dev: false
@@ -3086,7 +3095,7 @@ packages:
       minipass-sized: 1.0.3
       minizlib: 2.1.2
     optionalDependencies:
-      encoding: 0.1.14
+      encoding: 0.1.15
     dev: false
     optional: true
 
