@@ -106,6 +106,8 @@ export class QuaverPlayerManager<
         player.memory.isAdPlaying = data.memory.isAdPlaying ?? false;
         player.memory.savedFilters = data.memory.savedFilters;
         player.memory.trackStartTime = data.memory.trackStartTime;
+        player.memory.previousVolume =
+            data.volume === 0 ? data.memory.previousVolume : undefined;
         // Don't restore currentNowPlayingMessageId to prevent interaction with stale messages
         player.memory.currentNowPlayingMessageId = undefined;
     }
@@ -143,6 +145,13 @@ export class QuaverPlayerManager<
             await player.setNightcore(data.effects.nightcore);
         }
         await player.setVolumeTo(data.volume);
+        // setVolumeTo captures the default volume when restoring a muted player,
+        // so restore the saved previous volume instead of overwriting it.
+        if (data.volume === 0 && data.memory.previousVolume !== undefined) {
+            player.memory.previousVolume = data.memory.previousVolume;
+        } else {
+            delete player.memory.previousVolume;
+        }
         if (data.paused && !player.paused) {
             await player.setPause(true);
         }
