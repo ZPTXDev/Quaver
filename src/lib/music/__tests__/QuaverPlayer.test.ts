@@ -536,6 +536,41 @@ describe('QuaverPlayer', () => {
         expect(destroyPlayerMock).not.toHaveBeenCalled();
     });
 
+    it('does not re-add a track replayed via /previous to history when skipped', async () => {
+        const { player } = createGuildAndPlayer();
+        const t1 = makeTrack('t1');
+        const t2 = makeTrack('t2');
+
+        player.queue.current = t2;
+        player.playing = true;
+        player.memory.trackHistory = [t1];
+
+        expect(await player.playPreviousTrack('user-1')).toBe(
+            PlayerResponse.Success,
+        );
+        expect(player.queue.current?.id).toBe('t1');
+        expect(player.queue.current?.fromHistory).toBe(true);
+        expect(player.queue.tracks.map((t) => t.id)).toEqual(['t2']);
+
+        // Skipping the replayed track must not push it back onto history,
+        // otherwise /previous would replay it forever.
+        expect(await player.skipCurrentTrack('user-1')).toBe(
+            PlayerResponse.Success,
+        );
+        expect(player.memory.trackHistory).toEqual([]);
+        expect(await player.playPreviousTrack('user-1')).toBe(
+            PlayerResponse.NoPreviousTracks,
+        );
+
+        // A normal track is still recorded in history when skipped.
+        player.queue.current = makeTrack('t3');
+        player.playing = true;
+        expect(await player.skipCurrentTrack('user-1')).toBe(
+            PlayerResponse.Success,
+        );
+        expect(player.memory.trackHistory?.map((t) => t.id)).toEqual(['t3']);
+    });
+
     it('scopes stay disconnect guard to the configured stay channel', async () => {
         const { player, destroyPlayerMock } = createGuildAndPlayer();
         player.voice.channelId = 'vc-1';

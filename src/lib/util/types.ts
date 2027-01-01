@@ -65,6 +65,7 @@ export type QuaverSong = Song & {
     id?: string;
     isAd?: boolean;
     wasAutoplay?: boolean;
+    fromHistory?: boolean;
 };
 
 export type { QuaverQueue };

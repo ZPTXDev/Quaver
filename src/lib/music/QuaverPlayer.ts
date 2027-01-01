@@ -1124,8 +1124,14 @@ export class QuaverPlayer<
             return PlayerResponse.PlayerIdle;
         }
 
-        // Add current track to history (skip ads, but include autoplay tracks)
-        if (this.queue.current && !this.isAdTrack(this.queue.current)) {
+        // Add current track to history (skip ads, but include autoplay tracks).
+        // Tracks replayed via /previous are not re-added, otherwise /previous
+        // would keep replaying the same track forever.
+        if (
+            this.queue.current &&
+            !this.isAdTrack(this.queue.current) &&
+            !this.queue.current.fromHistory
+        ) {
             if (!this.memory.trackHistory) {
                 this.memory.trackHistory = [];
             }
@@ -1232,6 +1238,7 @@ export class QuaverPlayer<
 
         // Get the previous track
         const previousTrack = this.memory.trackHistory.pop()!;
+        previousTrack.fromHistory = true;
 
         // If there's a current track, push it to the front of the queue
         if (this.queue.current) {

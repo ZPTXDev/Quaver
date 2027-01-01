@@ -755,4 +755,22 @@ describe('music event handlers', () => {
         await trackEnd.execute(cleanupEnv.queue, shortTrack, 'cleanup');
         expect(cleanupEnv.queue.emit).toHaveBeenCalledWith('finish');
     });
+
+    it('does not re-add a track replayed via /previous to history when it finishes', async () => {
+        const trackEnd = (await import('../trackEnd')).default;
+
+        const replayedEnv = makeEventEnv({ humanCount: 1 });
+        replayedEnv.player.memory.trackHistory = [];
+        const replayed = makeTrack('replayed', { fromHistory: true });
+        await trackEnd.execute(replayedEnv.queue, replayed, 'finished');
+        expect(replayedEnv.player.memory.trackHistory).toEqual([]);
+
+        const normalEnv = makeEventEnv({ humanCount: 1 });
+        normalEnv.player.memory.trackHistory = [];
+        const normal = makeTrack('normal');
+        await trackEnd.execute(normalEnv.queue, normal, 'finished');
+        expect(normalEnv.player.memory.trackHistory.map((t: QuaverSong) => t.id)).toEqual([
+            'normal',
+        ]);
+    });
 });

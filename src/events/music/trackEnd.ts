@@ -259,9 +259,11 @@ export default {
                 queue.player.memory.lastPlayedTrack = track;
             }
 
-            // Add track to history when it finishes naturally (not skipped or replaced)
-            // Skip ads from history, but include autoplay tracks
-            if (reason === 'finished' && !isAdTrack) {
+            // Add track to history when it finishes naturally (not skipped or replaced).
+            // Skip ads from history, but include autoplay tracks.
+            // Tracks replayed via /previous are not re-added, otherwise /previous
+            // would keep replaying the same track forever.
+            if (reason === 'finished' && !isAdTrack && !track.fromHistory) {
                 if (!queue.player.memory.trackHistory) {
                     queue.player.memory.trackHistory = [];
                 }
