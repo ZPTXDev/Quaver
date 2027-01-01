@@ -144,7 +144,8 @@ export class QuaverPlayerManager<
         }
         await player.setVolumeTo(data.volume);
         if (data.paused && !player.paused) {
-            await player.setPause(true);
+            await player.pause();
+            player.memory.pausedTimestamp = Date.now();
         }
     }
 

@@ -26,7 +26,9 @@ async function pauseChannelSession(
     player: QuaverPlayer,
 ): Promise<void> {
     const guild = await QuaverGuild.wrap(player.guild);
+    const wasPaused = player.paused;
     await player.pause();
+    if (!wasPaused) player.logSessionEvent('PAUSE');
     guild.sendWebUpdate('pauseUpdate', player.paused);
     logger.info(`[G ${guild.id}] Setting pause timeout`);
     // As a failsafe, clear the pauseTimeout first before setting a new pauseTimeout
@@ -76,6 +78,8 @@ async function resumeChannelSession(
     const guild = await QuaverGuild.wrap(player.guild);
     logger.info(`[G ${guild.id}] Resuming session`);
     await player.resume();
+    player.restoredPaused = false;
+    player.logSessionEvent('RESUME');
     clearTimeout(player.timeout.pause);
     player.timeout.pause = null;
     player.timeout.pausedAlone = false;
@@ -130,6 +134,7 @@ async function onChannelEmpty(
             return;
         }
         await player.pause();
+        player.logSessionEvent('PAUSE');
         guild.sendWebUpdate('pauseUpdate', player.paused);
         player.timeout.pausedAlone = true;
         await player.sendMessage(

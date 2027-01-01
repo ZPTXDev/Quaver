@@ -127,27 +127,35 @@ async function restorePlayerWithOutcome(
         // This must happen before handling resumed state to ensure proper playback resumption
         let wasAutoUnpaused = false;
         let shouldStayPaused = false;
+        let lastPauseActor: { id: string; tag: string } | null = null;
         try {
-            if (snapshot.paused && Array.isArray(snapshot.sessionLogs)) {
-                const lastPause = [...snapshot.sessionLogs]
-                    .reverse()
-                    .find((l): boolean => l.action === 'PAUSE');
+            if (snapshot.paused) {
+                const lastPause = Array.isArray(snapshot.sessionLogs)
+                    ? [...snapshot.sessionLogs]
+                          .reverse()
+                          .find((l): boolean => l.action === 'PAUSE')
+                    : undefined;
 
-                if (lastPause) {
+                if (lastPause && !lastPause.userId && !lastPause.userTag) {
                     // Bot pause: no userId/userTag (regardless of age)
-                    if (!lastPause.userId && !lastPause.userTag) {
-                        await player.setPause(false);
-                        wasAutoUnpaused = true;
-                        logger.info(
-                            `[G ${guild.id}] Unpaused restored player (bot-initiated pause)`,
-                        );
-                    } else {
-                        // Human-initiated pause: has userId or userTag - should stay paused
-                        shouldStayPaused = true;
-                        logger.info(
-                            `[G ${guild.id}] Retaining paused state (human-initiated)`,
-                        );
+                    await player.setPause(false);
+                    wasAutoUnpaused = true;
+                    logger.info(
+                        `[G ${guild.id}] Unpaused restored player (bot-initiated pause)`,
+                    );
+                } else {
+                    // Human-initiated pause (or unknown): should stay paused
+                    shouldStayPaused = true;
+                    player.restoredPaused = true;
+                    if (lastPause?.userId) {
+                        lastPauseActor = {
+                            id: lastPause.userId,
+                            tag: lastPause.userTag ?? lastPause.userId,
+                        };
                     }
+                    logger.info(
+                        `[G ${guild.id}] Retaining paused state (human-initiated)`,
+                    );
                 }
             }
         } catch (err) {
@@ -191,7 +199,7 @@ async function restorePlayerWithOutcome(
             }
             // If human paused it, pause the player again after starting
             if (shouldStayPaused && snapshot.queue.current) {
-                await player.setPause(true);
+                await player.setPause(true, lastPauseActor);
             }
         } else if (wasAutoUnpaused && snapshot.queue.current) {
             // When resumed and we just auto-unpaused, ensure the current track starts playing
@@ -215,6 +223,11 @@ async function restorePlayerWithOutcome(
                 // Current track exists but not playing - just resume instead of advancing queue
                 await player.resume();
             }
+        }
+
+        // Ensure a human-paused session stays paused even when resumed from Lavalink
+        if (shouldStayPaused && !player.paused) {
+            await player.setPause(true, lastPauseActor);
         }
 
         // Send pause notification if the player should stay paused

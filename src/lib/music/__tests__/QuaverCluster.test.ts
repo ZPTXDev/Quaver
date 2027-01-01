@@ -238,7 +238,15 @@ describe('QuaverNode, QuaverPlayerManager, ClusterPlayerManager, and QuaverClust
             queue: { current: track, tracks: [track] },
             effects: { bassboost: true, nightcore: false },
             memory: { shuffle: true, alternate: false, isAdPlaying: false },
-            sessionLogs: [],
+            sessionLogs: [
+                {
+                    timestamp: 1,
+                    action: 'PAUSE',
+                    userId: 'u-1',
+                    userTag: 'User#1',
+                    details: null,
+                },
+            ],
         };
 
         await expect(
@@ -250,6 +258,11 @@ describe('QuaverNode, QuaverPlayerManager, ClusterPlayerManager, and QuaverClust
         expect(restoredFresh.memory.bassboost).toBe(true);
         expect(restoredFresh.volume).toBe(70);
         expect(restoredFresh.paused).toBe(true);
+        expect(
+            restoredFresh.sessionLogs.filter(
+                (log): boolean => log.action === 'PAUSE',
+            ).at(-1)?.userId,
+        ).toBe('u-1');
 
         manager.cache.clear();
         const restoredResumed = await manager.createFromJSON(guild, snapshot, true);
