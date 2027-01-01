@@ -3,9 +3,19 @@ import { ChatInputCommandHandler } from '#src/lib/builders';
 import { QuaverGuild } from '#src/lib/guild';
 import { getLocaleString } from '#src/lib/locales';
 import { PlayerResponse } from '#src/lib/music';
-import type { QuaverSong} from '#src/lib/util';
-import { Check, getTrackMarkdownLocaleString, settings, } from '#src/lib/util';
-import { SlashCommandBuilder, type SlashCommandIntegerOption, } from 'discord.js';
+import type { QuaverSong } from '#src/lib/util';
+import {
+    Check,
+    getRequesterStatus,
+    getTrackMarkdownLocaleString,
+    RequesterStatus,
+    settings,
+} from '#src/lib/util';
+import {
+    type GuildMember,
+    SlashCommandBuilder,
+    type SlashCommandIntegerOption,
+} from 'discord.js';
 
 export default new ChatInputCommandHandler()
     .setData(
@@ -58,7 +68,27 @@ export default new ChatInputCommandHandler()
         const player = await guild.getPlayer();
         const showArtist = (await guild.settings.get<boolean>('showartist')) ?? true;
         const track = player.queue.tracks[oldPosition - 1];
-        const response = await player.moveQueuedTrack(oldPosition, newPosition, interaction.user, showArtist);
+        if (
+            track &&
+            (await getRequesterStatus(
+                track,
+                interaction.member as GuildMember,
+                player.queue.channel,
+            )) === RequesterStatus.NotRequester
+        ) {
+            await interaction.replyHandler.reply(
+                guild.locale('CHECK.NOT_REQUESTER'),
+                { type: MessageOptionsBuilderType.Error },
+            );
+            return;
+        }
+        const response = await player.moveQueuedTrack(
+            oldPosition,
+            newPosition,
+            interaction.user,
+            showArtist,
+            track?.id,
+        );
         switch (response) {
             case PlayerResponse.QueueInsufficientTracks:
                 await interaction.replyHandler.reply(
